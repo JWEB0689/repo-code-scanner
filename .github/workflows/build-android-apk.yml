@@ -55,9 +55,60 @@ jobs:
               printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
             fi
           fi
-          if [ ! -f app/google-services.json ]; then
-            echo "::error::app/google-services.json is missing. Add GOOGLE_SERVICES_JSON or GOOGLE_SERVICES_JSON_BASE64 in GitHub Repository Secrets (downloaded from Firebase Console for project gen-lang-client-0088856169) so Google Sign-In, Firestore, and Firebase AI work."
-            exit 1
+          if [ -f app/google-services.json ]; then
+            # Fail loudly on a malformed secret instead of a cryptic Gradle error later.
+            python3 -m json.tool app/google-services.json > /dev/null
+            echo "Using real app/google-services.json (from repo or GitHub Secrets)."
+          else
+            # No secret configured yet: don't hard-fail CI. Write a well-formed
+            # placeholder so the google-services plugin generates the resources
+            # the code compiles against (R.string.default_web_client_id, etc.).
+            # This APK builds and installs, but Google Sign-In, Firestore and
+            # Firebase AI will NOT work in it until the real file is supplied via
+            # the GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 secrets
+            # (Firebase Console, project gen-lang-client-0088856169).
+            echo "::warning::No GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 secret set - building with a placeholder google-services.json. Google Sign-In, Firestore, and Firebase AI will not work in this APK."
+            cat > app/google-services.json <<'EOF'
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "gen-lang-client-0088856169",
+              "storage_bucket": "gen-lang-client-0088856169.appspot.com"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
+                  "android_client_info": {
+                    "package_name": "com.aistudio.diffcraft.rxqvmk"
+                  }
+                },
+                "oauth_client": [
+                  {
+                    "client_id": "000000000000-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.apps.googleusercontent.com",
+                    "client_type": 3
+                  }
+                ],
+                "api_key": [
+                  {
+                    "current_key": "AIzaSyPlaceholderKeyForCiBuildsOnly000000"
+                  }
+                ],
+                "services": {
+                  "appinvite_service": {
+                    "other_platform_oauth_client": [
+                      {
+                        "client_id": "000000000000-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.apps.googleusercontent.com",
+                        "client_type": 3
+                      }
+                    ]
+                  }
+                }
+              }
+            ],
+            "configuration_version": "1"
+          }
+          EOF
           fi
 
       - name: Ensure debug keystore exists
