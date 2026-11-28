@@ -30,8 +30,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Speed
@@ -69,12 +71,14 @@ import com.example.ui.theme.Cyan400
 import com.example.ui.theme.Emerald400
 import com.example.ui.theme.Rose400
 import com.example.viewmodel.AnalyzerUiState
+import com.example.viewmodel.GeminiKeyUiState
 import com.example.viewmodel.GitHubAuthUiState
 
 @Composable
 fun DashboardScreen(
     analyzerState: AnalyzerUiState,
     gitHubAuthState: GitHubAuthUiState,
+    geminiKeyState: GeminiKeyUiState,
     reviews: List<CodeReviewRecord>,
     onSelectReview: (CodeReviewRecord) -> Unit,
     onOpenAnalyzer: () -> Unit,
@@ -82,6 +86,8 @@ fun DashboardScreen(
     onVerifyWithSearch: () -> Unit,
     onOpenSecurityLab: () -> Unit,
     onOpenChat: () -> Unit,
+    onOpenGitHubConnect: () -> Unit,
+    onOpenGeminiKeySetup: () -> Unit,
     onCopiedNotice: (String) -> Unit
 ) {
     val activeReview = analyzerState.activeReview ?: reviews.firstOrNull()
@@ -150,6 +156,66 @@ fun DashboardScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("New Audit")
+                    }
+                }
+            }
+
+            // Direct Service Connection Controls (GitHub + Gemini API Key)
+            item(key = "dashboard_quick_connections") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val gitHubConnected = gitHubAuthState.session != null
+                    OutlinedButton(
+                        onClick = onOpenGitHubConnect,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("dashboard_connect_github_button"),
+                        border = BorderStroke(
+                            1.dp,
+                            if (gitHubConnected) Emerald400.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outline
+                        )
+                    ) {
+                        Icon(
+                            imageVector = if (gitHubConnected) Icons.Filled.CheckCircle else Icons.Filled.Code,
+                            contentDescription = "Connect GitHub",
+                            tint = if (gitHubConnected) Emerald400 else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = gitHubAuthState.session?.let { "@${it.login}" } ?: "Connect GitHub",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+
+                    val geminiConnected = geminiKeyState.hasCustomApiKey
+                    OutlinedButton(
+                        onClick = onOpenGeminiKeySetup,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("dashboard_gemini_key_button"),
+                        border = BorderStroke(
+                            1.dp,
+                            if (geminiConnected) Emerald400.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outline
+                        )
+                    ) {
+                        Icon(
+                            imageVector = if (geminiConnected) Icons.Filled.CheckCircle else Icons.Filled.Key,
+                            contentDescription = "Configure Gemini API Key",
+                            tint = if (geminiConnected) Emerald400 else MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (geminiConnected) "Gemini Key Set" else "Gemini API Key",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelLarge
+                        )
                     }
                 }
             }

@@ -17,13 +17,22 @@ import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.Collections
+import java.util.concurrent.TimeUnit
 
 data class AiCodeAnalysisResult(
     val tldr: String,
@@ -40,7 +49,7 @@ data class AiCodeAnalysisResult(
 
 private const val TAG = "GeminiCodeReviewService"
 
-// Free-tier Firebase AI Logic models (billing NOT required; App Check attested, no API key needed)
+// Free-tier Gemini models (billing NOT required)
 const val MODEL_STANDARD_FREE = "gemini-3.8-flash"
 const val MODEL_LITE_FREE = "gemini-3.5-flash-lite"
 
@@ -96,7 +105,6 @@ object DiffCompactor {
                 consecutiveContext = 0
                 kept.add(line)
             } else if (line.isNotBlank()) {
-                // Keep up to 2 unchanged context lines around edits to preserve semantics while saving tokens
                 if (consecutiveContext < 2) {
                     kept.add(line)
                     consecutiveContext++
@@ -124,7 +132,9 @@ object DiffCompactor {
     }
 }
 
-class GeminiCodeReviewService {
+class GeminiCodeReviewService(
+    private val userGeminiApiKeyProvider: () -> String? = { null }
+) {
 
     private val analysisCache: MutableMap<String, AiCodeAnalysisResult> =
         Collections.synchronizedMap(
@@ -133,6 +143,28 @@ class GeminiCodeReviewService {
                     size > 25
             }
         )
+
+    private val directHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(55, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val reviewSystemText = """
+        You are DiffCraft's Principal Android & Security Code Reviewer and Refactoring Engine.
+        Analyze submitted GitHub Pull Request diffs with precision and conciseness:
+        1. Provide a crisp 2-sentence TL;DR and a clear executive diff summary.
+        2. Refactoring Engine: Suggest actionable before/after refactorings covering:
+           - Renaming ambiguous variables/functions for clarity (VARIABLE_NAMING)
+           - Kotlin-idiomatic patterns (KOTLIN_IDIOM)
+           - Optimizing heavy computations, O(n^2) loops, allocations, main-thread blocking, or recomposition churn (COMPUTATION_OPTIMIZATION)
+           - Clean architecture & modularity (ARCHITECTURE)
+        3. Security Audit: Detect hardcoded API keys/secrets, SQL injection risks, insecure storage, unsafe WebView/TLS, weak cryptography, and auth flaws.
+        4. Performance Improvements: Give concrete, measurable performance optimization tips.
+        Keep code snippets short, direct, and ready to apply.
+    """.trimIndent()
 
     private val reviewResponseSchema = Schema.obj(
         properties = mapOf(
@@ -203,25 +235,9 @@ class GeminiCodeReviewService {
         )
     )
 
-    private val reviewSystemInstruction = content {
-        text(
-            """
-            You are DiffCraft's Principal Android & Security Code Reviewer and Refactoring Engine.
-            Analyze submitted GitHub Pull Request diffs with precision and conciseness:
-            1. Provide a crisp 2-sentence TL;DR and a clear executive diff summary.
-            2. Refactoring Engine: Suggest actionable before/after refactorings covering:
-               - Renaming ambiguous variables/functions for clarity (VARIABLE_NAMING)
-               - Kotlin-idiomatic patterns (KOTLIN_IDIOM)
-               - Optimizing heavy computations, O(n^2) loops, allocations, main-thread blocking, or recomposition churn (COMPUTATION_OPTIMIZATION)
-               - Clean architecture & modularity (ARCHITECTURE)
-            3. Security Audit: Detect hardcoded API keys/secrets, SQL injection risks, insecure storage, unsafe WebView/TLS, weak cryptography, and auth flaws.
-            4. Performance Improvements: Give concrete, measurable performance optimization tips.
-            Keep code snippets short, direct, and ready to apply.
-            """.trimIndent()
-        )
-    }
+    private val reviewSystemInstruction = content { text(reviewSystemText) }
 
-    // 1. Primary Free-Tier Structured Reviewer (gemini-3.8-flash — billing not required)
+    // Firebase AI Logic models (default when no user-entered Gemini API key is configured)
     private val standardReviewModel by lazy {
         Firebase.ai.generativeModel(
             modelName = MODEL_STANDARD_FREE,
@@ -233,7 +249,6 @@ class GeminiCodeReviewService {
         )
     }
 
-    // 2. Ultra-Fast Free-Tier Lite Reviewer for compact diffs (gemini-3.5-flash-lite — billing not required)
     private val liteReviewModel by lazy {
         Firebase.ai.generativeModel(
             modelName = MODEL_LITE_FREE,
@@ -245,7 +260,6 @@ class GeminiCodeReviewService {
         )
     }
 
-    // 3. Free-Tier Google Search Grounded Security & Docs Verifier (gemini-3.8-flash + googleSearch)
     private val searchGroundedModel by lazy {
         Firebase.ai.generativeModel(
             modelName = MODEL_STANDARD_FREE,
@@ -263,7 +277,6 @@ class GeminiCodeReviewService {
         )
     }
 
-    // 4. Free-Tier Interactive Multi-Turn Streaming Code Review Chat (gemini-3.8-flash)
     private val chatModel by lazy {
         Firebase.ai.generativeModel(
             modelName = MODEL_STANDARD_FREE,
@@ -279,10 +292,50 @@ class GeminiCodeReviewService {
         )
     }
 
+    private fun activeUserApiKey(): String? =
+        userGeminiApiKeyProvider()?.trim()?.takeIf { it.isNotEmpty() }
+
     /**
-     * Single-call consolidated PR diff analysis via Firebase AI Logic (free tier).
-     * Automatically compacts the diff, checks an in-memory SHA-256 cache, and routes
-     * compact low-risk diffs to gemini-3.5-flash-lite and larger/complex diffs to gemini-3.8-flash.
+     * Live validation of a user-entered Gemini API key against the Gemini API.
+     */
+    suspend fun testUserApiKey(apiKey: String): Result<String> = withContext(Dispatchers.IO) {
+        val cleaned = apiKey.trim()
+        if (cleaned.length < 12) {
+            return@withContext Result.failure(IllegalArgumentException("API key looks too short. Paste a valid Gemini API key from AI Studio."))
+        }
+        try {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models"
+            val request = Request.Builder()
+                .url(url)
+                .header("x-goog-api-key", cleaned)
+                .get()
+                .build()
+            directHttpClient.newCall(request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val errMsg = runCatching {
+                        JSONObject(bodyStr).optJSONObject("error")?.optString("message")
+                    }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: "Gemini API returned HTTP ${response.code}"
+                    return@withContext Result.failure(IllegalStateException(errMsg))
+                }
+                val modelsCount = runCatching {
+                    JSONObject(bodyStr).optJSONArray("models")?.length() ?: 0
+                }.getOrDefault(0)
+                Result.success("Connected to Gemini API ($modelsCount models available).")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Gemini API key test failed", e)
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Unable to reach Gemini API.", e))
+        }
+    }
+
+    /**
+     * Single-call consolidated PR diff analysis.
+     * Uses the user's own Gemini API key if saved in-app (works in any standalone APK);
+     * otherwise uses Firebase AI Logic (free tier via App Check).
      */
     suspend fun analyzeDiffDeeply(
         repoFullName: String,
@@ -303,7 +356,6 @@ class GeminiCodeReviewService {
         }
         val useLiteTier = compactedDiff.length <= 1_500 && !hasCriticalOrHighStatic
         val chosenModelName = if (useLiteTier) MODEL_LITE_FREE else MODEL_STANDARD_FREE
-        val chosenModel = if (useLiteTier) liteReviewModel else standardReviewModel
 
         val staticContext = if (staticFindings.isEmpty()) {
             "None detected by static scanner."
@@ -325,6 +377,18 @@ class GeminiCodeReviewService {
             appendLine(compactedDiff)
         }
 
+        val userKey = activeUserApiKey()
+        if (userKey != null) {
+            val parsed = analyzeViaDirectApiKey(
+                apiKey = userKey,
+                preferredModel = chosenModelName,
+                prompt = prompt
+            )
+            analysisCache[cacheKey] = parsed
+            return parsed
+        }
+
+        val chosenModel = if (useLiteTier) liteReviewModel else standardReviewModel
         try {
             val response = withTimeout(60_000L) {
                 chosenModel.generateContent(prompt)
@@ -344,7 +408,10 @@ class GeminiCodeReviewService {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Firebase AI diff analysis failed ($chosenModelName)", e)
-            throw e
+            throw IllegalStateException(
+                "${e.localizedMessage ?: "Firebase AI call failed."} Tap the Key icon at top to enter your free Gemini API key if running a standalone APK.",
+                e
+            )
         }
     }
 
@@ -364,6 +431,11 @@ class GeminiCodeReviewService {
             }
             appendLine("Code excerpt:\n$compactedExcerpt")
             appendLine("Provide concise remediation guidance grounded in official docs.")
+        }
+
+        val userKey = activeUserApiKey()
+        if (userKey != null) {
+            return verifySearchViaDirectApiKey(userKey, prompt)
         }
 
         try {
@@ -408,6 +480,20 @@ class GeminiCodeReviewService {
         activeContextHeader: String?,
         activeDiffExcerpt: String?
     ): Flow<String> {
+        val userKey = activeUserApiKey()
+        if (userKey != null) {
+            return flow {
+                val reply = chatViaDirectApiKey(
+                    apiKey = userKey,
+                    historyRecords = historyRecords,
+                    userMessage = userMessage,
+                    activeContextHeader = activeContextHeader,
+                    activeDiffExcerpt = activeDiffExcerpt
+                )
+                emit(reply)
+            }
+        }
+
         val history = buildList {
             if (!activeContextHeader.isNullOrBlank() && !activeDiffExcerpt.isNullOrBlank()) {
                 val compactContext = DiffCompactor.compactForAi(activeDiffExcerpt, maxChars = 6_000)
@@ -430,6 +516,282 @@ class GeminiCodeReviewService {
 
         val chat = chatModel.startChat(history = history)
         return chat.sendMessageStream(userMessage).mapNotNull { chunk -> chunk.text }
+    }
+
+    private suspend fun analyzeViaDirectApiKey(
+        apiKey: String,
+        preferredModel: String,
+        prompt: String
+    ): AiCodeAnalysisResult = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put(
+                "system_instruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", reviewSystemText)))
+            )
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject()
+                    .put("responseMimeType", "application/json")
+                    .put("responseSchema", buildRestReviewSchema())
+            )
+        }
+
+        val responseJson = executeDirectGenerateContent(
+            apiKey = apiKey,
+            modelName = preferredModel,
+            requestBodyJson = payload
+        )
+        val rawText = extractFirstCandidateText(responseJson)
+            ?: throw IllegalStateException("Gemini API returned an empty analysis response.")
+        parseAnalysisJson(rawText, modelUsed = "$preferredModel (API key)")
+    }
+
+    private suspend fun verifySearchViaDirectApiKey(
+        apiKey: String,
+        prompt: String
+    ): GroundingAdvisory = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                )
+            )
+            put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+        }
+        val responseJson = executeDirectGenerateContent(
+            apiKey = apiKey,
+            modelName = MODEL_STANDARD_FREE,
+            requestBodyJson = payload
+        )
+        val text = extractFirstCandidateText(responseJson)
+            ?: throw IllegalStateException("Search-grounded advisory returned an empty response.")
+        val sources = extractGroundingSources(responseJson)
+        GroundingAdvisory(summaryText = text, sources = sources)
+    }
+
+    private suspend fun chatViaDirectApiKey(
+        apiKey: String,
+        historyRecords: List<ChatMessageRecord>,
+        userMessage: String,
+        activeContextHeader: String?,
+        activeDiffExcerpt: String?
+    ): String = withContext(Dispatchers.IO) {
+        val contents = JSONArray()
+        if (!activeContextHeader.isNullOrBlank() && !activeDiffExcerpt.isNullOrBlank()) {
+            val compactContext = DiffCompactor.compactForAi(activeDiffExcerpt, maxChars = 6_000)
+            contents.put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", "Active Pull Request Context ($activeContextHeader):\n$compactContext")))
+            )
+            contents.put(
+                JSONObject()
+                    .put("role", "model")
+                    .put("parts", JSONArray().put(JSONObject().put("text", "Loaded diff context for $activeContextHeader. Ask about security, refactoring, or performance.")))
+            )
+        }
+        historyRecords.takeLast(10).forEach { record ->
+            val role = if (record.role == "model") "model" else "user"
+            contents.put(
+                JSONObject()
+                    .put("role", role)
+                    .put("parts", JSONArray().put(JSONObject().put("text", record.text)))
+            )
+        }
+        contents.put(
+            JSONObject()
+                .put("role", "user")
+                .put("parts", JSONArray().put(JSONObject().put("text", userMessage)))
+        )
+
+        val payload = JSONObject().apply {
+            put(
+                "system_instruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "text",
+                            "You are DiffCraft AI, a Principal Android, Kotlin, and Application Security Code Reviewer. Help the engineer inspect pull requests, fix vulnerabilities, apply Kotlin idioms, and optimize performance."
+                        )
+                    )
+                )
+            )
+            put("contents", contents)
+        }
+
+        val responseJson = executeDirectGenerateContent(
+            apiKey = apiKey,
+            modelName = MODEL_STANDARD_FREE,
+            requestBodyJson = payload
+        )
+        extractFirstCandidateText(responseJson)
+            ?: throw IllegalStateException("Gemini API returned an empty chat response.")
+    }
+
+    private fun executeDirectGenerateContent(
+        apiKey: String,
+        modelName: String,
+        requestBodyJson: JSONObject
+    ): JSONObject {
+        val candidateModels = listOf(modelName, MODEL_STANDARD_FREE, MODEL_LITE_FREE).distinct()
+        var lastError: Exception? = null
+
+        for (candidate in candidateModels) {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$candidate:generateContent"
+            val body = requestBodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+            val request = Request.Builder()
+                .url(url)
+                .header("x-goog-api-key", apiKey)
+                .post(body)
+                .build()
+
+            try {
+                directHttpClient.newCall(request).execute().use { response ->
+                    val responseBody = response.body?.string().orEmpty()
+                    if (response.isSuccessful) {
+                        return JSONObject(responseBody)
+                    }
+                    val apiMessage = runCatching {
+                        JSONObject(responseBody).optJSONObject("error")?.optString("message")
+                    }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: "Gemini API error (HTTP ${response.code})"
+                    lastError = IllegalStateException(apiMessage)
+                    // Only try fallback model on 404 model-not-found
+                    if (response.code != 404) {
+                        throw lastError!!
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (e is IllegalStateException && !e.message.orEmpty().contains("not found", ignoreCase = true)) {
+                    throw e
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Gemini API request failed.")
+    }
+
+    private fun extractFirstCandidateText(responseJson: JSONObject): String? {
+        val candidates = responseJson.optJSONArray("candidates") ?: return null
+        if (candidates.length() == 0) return null
+        val parts = candidates.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts") ?: return null
+        val sb = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val partText = parts.optJSONObject(i)?.optString("text").orEmpty()
+            if (partText.isNotEmpty()) sb.append(partText)
+        }
+        return sb.toString().trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun extractGroundingSources(responseJson: JSONObject): List<GroundingSource> {
+        val chunks = responseJson.optJSONArray("candidates")
+            ?.optJSONObject(0)
+            ?.optJSONObject("groundingMetadata")
+            ?.optJSONArray("groundingChunks") ?: return emptyList()
+        val list = mutableListOf<GroundingSource>()
+        for (i in 0 until chunks.length()) {
+            val web = chunks.optJSONObject(i)?.optJSONObject("web") ?: continue
+            val uri = web.optString("uri").trim()
+            val title = web.optString("title").trim()
+            if (uri.isNotEmpty()) {
+                list.add(GroundingSource(title = title.ifBlank { uri }, url = uri))
+            }
+        }
+        return list.distinctBy { it.url }
+    }
+
+    private fun buildRestReviewSchema(): JSONObject {
+        val refactorProps = JSONObject()
+            .put("title", JSONObject().put("type", "STRING"))
+            .put(
+                "category",
+                JSONObject()
+                    .put("type", "STRING")
+                    .put("enum", JSONArray(listOf("VARIABLE_NAMING", "KOTLIN_IDIOM", "COMPUTATION_OPTIMIZATION", "ARCHITECTURE")))
+            )
+            .put(
+                "impact",
+                JSONObject()
+                    .put("type", "STRING")
+                    .put("enum", JSONArray(listOf("HIGH", "MEDIUM", "LOW")))
+            )
+            .put("filePath", JSONObject().put("type", "STRING"))
+            .put("explanation", JSONObject().put("type", "STRING"))
+            .put("beforeCode", JSONObject().put("type", "STRING"))
+            .put("afterCode", JSONObject().put("type", "STRING"))
+
+        val findingProps = JSONObject()
+            .put("title", JSONObject().put("type", "STRING"))
+            .put(
+                "severity",
+                JSONObject()
+                    .put("type", "STRING")
+                    .put("enum", JSONArray(listOf("CRITICAL", "HIGH", "MEDIUM", "LOW")))
+            )
+            .put(
+                "category",
+                JSONObject()
+                    .put("type", "STRING")
+                    .put("enum", JSONArray(listOf("SECRETS", "SQL_INJECTION", "INSECURE_STORAGE", "NETWORK_WEBVIEW", "CRYPTO", "AUTH_LOGIC")))
+            )
+            .put("filePath", JSONObject().put("type", "STRING"))
+            .put("lineHint", JSONObject().put("type", "STRING"))
+            .put("description", JSONObject().put("type", "STRING"))
+            .put("remediation", JSONObject().put("type", "STRING"))
+
+        val rootProps = JSONObject()
+            .put("tldr", JSONObject().put("type", "STRING"))
+            .put("summary", JSONObject().put("type", "STRING"))
+            .put("qualityScore", JSONObject().put("type", "INTEGER"))
+            .put("securityScore", JSONObject().put("type", "INTEGER"))
+            .put(
+                "riskLevel",
+                JSONObject()
+                    .put("type", "STRING")
+                    .put("enum", JSONArray(listOf("LOW", "MEDIUM", "HIGH", "CRITICAL")))
+            )
+            .put(
+                "refactors",
+                JSONObject()
+                    .put("type", "ARRAY")
+                    .put("items", JSONObject().put("type", "OBJECT").put("properties", refactorProps))
+            )
+            .put(
+                "securityFindings",
+                JSONObject()
+                    .put("type", "ARRAY")
+                    .put("items", JSONObject().put("type", "OBJECT").put("properties", findingProps))
+            )
+            .put(
+                "performanceTips",
+                JSONObject()
+                    .put("type", "ARRAY")
+                    .put("items", JSONObject().put("type", "STRING"))
+            )
+
+        return JSONObject()
+            .put("type", "OBJECT")
+            .put("properties", rootProps)
+            .put(
+                "required",
+                JSONArray(listOf("tldr", "summary", "qualityScore", "securityScore", "riskLevel", "refactors", "securityFindings", "performanceTips"))
+            )
     }
 
     private fun parseAnalysisJson(jsonString: String, modelUsed: String): AiCodeAnalysisResult {

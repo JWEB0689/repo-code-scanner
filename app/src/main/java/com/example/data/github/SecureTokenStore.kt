@@ -76,6 +76,55 @@ class SecureTokenStore(context: Context) {
             .apply()
     }
 
+    fun saveGeminiApiKey(profileKey: String, apiKey: String) {
+        val cleaned = apiKey.trim()
+        if (profileKey.isBlank() || cleaned.isEmpty()) return
+        try {
+            prefs.edit()
+                .putString(keyFor(profileKey, "enc_gemini_key"), encryptString(cleaned))
+                .apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to securely encrypt Gemini API key", e)
+        }
+    }
+
+    fun loadGeminiApiKey(profileKey: String): String? {
+        if (profileKey.isBlank()) return null
+        val encrypted = prefs.getString(keyFor(profileKey, "enc_gemini_key"), null) ?: return null
+        return try {
+            decryptString(encrypted).takeIf { it.isNotBlank() }
+        } catch (e: Exception) {
+            Log.w(TAG, "Stored Gemini API key could not be decrypted; clearing stale entry")
+            clearGeminiApiKey(profileKey)
+            null
+        }
+    }
+
+    fun clearGeminiApiKey(profileKey: String) {
+        if (profileKey.isBlank()) return
+        prefs.edit().remove(keyFor(profileKey, "enc_gemini_key")).apply()
+    }
+
+    fun saveCustomGitHubClientId(profileKey: String, clientId: String) {
+        val cleaned = clientId.trim()
+        if (profileKey.isBlank()) return
+        if (cleaned.isEmpty()) {
+            clearCustomGitHubClientId(profileKey)
+            return
+        }
+        prefs.edit().putString(keyFor(profileKey, "gh_client_id"), cleaned).apply()
+    }
+
+    fun loadCustomGitHubClientId(profileKey: String): String? {
+        if (profileKey.isBlank()) return null
+        return prefs.getString(keyFor(profileKey, "gh_client_id"), null)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun clearCustomGitHubClientId(profileKey: String) {
+        if (profileKey.isBlank()) return
+        prefs.edit().remove(keyFor(profileKey, "gh_client_id")).apply()
+    }
+
     private fun keyFor(uid: String, suffix: String): String = "gh_${uid}_$suffix"
 
     private fun getOrCreateSecretKey(): SecretKey {

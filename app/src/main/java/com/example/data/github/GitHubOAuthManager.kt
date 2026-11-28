@@ -81,7 +81,9 @@ interface GitHubOAuthApi {
  * 1. Browser Authorization Code Flow with PKCE (S256) and 256-bit CSRF state verification
  * 2. OAuth2 Device Authorization Grant (RFC 8628, requires only GITHUB_CLIENT_ID)
  */
-class GitHubOAuthManager {
+class GitHubOAuthManager(
+    private val customClientIdProvider: () -> String? = { null }
+) {
 
     private val secureRandom = SecureRandom()
 
@@ -117,6 +119,8 @@ class GitHubOAuthManager {
     }
 
     fun getConfiguredClientId(): String? {
+        val custom = customClientIdProvider()?.trim().orEmpty()
+        if (custom.isNotEmpty() && custom != PLACEHOLDER_CLIENT_ID) return custom
         val raw = BuildConfig.GITHUB_CLIENT_ID.trim()
         if (raw.isEmpty() || raw == PLACEHOLDER_CLIENT_ID) return null
         return raw

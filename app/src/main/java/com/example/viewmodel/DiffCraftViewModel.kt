@@ -91,6 +91,14 @@ data class AnalyzerUiState(
     val statusBanner: String? = null
 )
 
+data class GeminiKeyUiState(
+    val hasCustomApiKey: Boolean = false,
+    val maskedKeyPreview: String = "",
+    val isTesting: Boolean = false,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null
+)
+
 data class ChatUiState(
     val isStreaming: Boolean = false,
     val streamingReply: String = "",
@@ -98,7 +106,7 @@ data class ChatUiState(
 )
 
 class DiffCraftViewModel(
-    private val firestoreRepository: FirestoreRepository,
+    private val firestoreRepository: FirestoreRepository?,
     private val gitHubRepository: GitHubRepository,
     private val gitHubOAuthManager: GitHubOAuthManager,
     private val secureTokenStore: SecureTokenStore,
@@ -106,64 +114,103 @@ class DiffCraftViewModel(
     private val currentUserId: String
 ) : ViewModel() {
 
+    private val isCloudSyncEnabled: Boolean = firestoreRepository != null
+
+    private val _localReviews = MutableStateFlow<List<CodeReviewRecord>>(emptyList())
+    private val _localTrackedRepos = MutableStateFlow<List<TrackedRepo>>(emptyList())
+    private val _localChatMessages = MutableStateFlow<List<ChatMessageRecord>>(emptyList())
+
     val reviewsState: StateFlow<UiState<List<CodeReviewRecord>>> =
-        firestoreRepository.observeReviews(currentUserId)
-            .map<List<CodeReviewRecord>, UiState<List<CodeReviewRecord>>> { UiState.Success(it) }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val rootError = firestoreError ?: error
-                Log.w(TAG, "Error observing reviews", rootError)
-                emit(UiState.Error(rootError.message ?: "Failed to load review history."))
-            }
-            .stateIn(
-                scope = viewModelScope,
-                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-                initialValue = UiState.Loading
-            )
+        if (firestoreRepository != null) {
+            firestoreRepository.observeReviews(currentUserId)
+                .map<List<CodeReviewRecord>, UiState<List<CodeReviewRecord>>> { UiState.Success(it) }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val rootError = firestoreError ?: error
+                    Log.w(TAG, "Error observing reviews", rootError)
+                    emit(UiState.Error(rootError.message ?: "Failed to load review history."))
+                }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                    initialValue = UiState.Loading
+                )
+        } else {
+            _localReviews
+                .map<List<CodeReviewRecord>, UiState<List<CodeReviewRecord>>> { UiState.Success(it) }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                    initialValue = UiState.Success(emptyList())
+                )
+        }
 
     val trackedReposState: StateFlow<UiState<List<TrackedRepo>>> =
-        firestoreRepository.observeTrackedRepos(currentUserId)
-            .map<List<TrackedRepo>, UiState<List<TrackedRepo>>> { UiState.Success(it) }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val rootError = firestoreError ?: error
-                Log.w(TAG, "Error observing tracked repos", rootError)
-                emit(UiState.Error(rootError.message ?: "Failed to load tracked repos."))
-            }
-            .stateIn(
-                scope = viewModelScope,
-                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-                initialValue = UiState.Loading
-            )
+        if (firestoreRepository != null) {
+            firestoreRepository.observeTrackedRepos(currentUserId)
+                .map<List<TrackedRepo>, UiState<List<TrackedRepo>>> { UiState.Success(it) }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val rootError = firestoreError ?: error
+                    Log.w(TAG, "Error observing tracked repos", rootError)
+                    emit(UiState.Error(rootError.message ?: "Failed to load tracked repos."))
+                }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                    initialValue = UiState.Loading
+                )
+        } else {
+            _localTrackedRepos
+                .map<List<TrackedRepo>, UiState<List<TrackedRepo>>> { UiState.Success(it) }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                    initialValue = UiState.Success(emptyList())
+                )
+        }
 
     val chatMessagesState: StateFlow<UiState<List<ChatMessageRecord>>> =
-        firestoreRepository.observeChatMessages(currentUserId)
-            .map<List<ChatMessageRecord>, UiState<List<ChatMessageRecord>>> { UiState.Success(it) }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val rootError = firestoreError ?: error
-                Log.w(TAG, "Error observing chat messages", rootError)
-                emit(UiState.Error(rootError.message ?: "Failed to load chat history."))
-            }
-            .stateIn(
-                scope = viewModelScope,
-                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-                initialValue = UiState.Loading
-            )
+        if (firestoreRepository != null) {
+            firestoreRepository.observeChatMessages(currentUserId)
+                .map<List<ChatMessageRecord>, UiState<List<ChatMessageRecord>>> { UiState.Success(it) }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val rootError = firestoreError ?: error
+                    Log.w(TAG, "Error observing chat messages", rootError)
+                    emit(UiState.Error(rootError.message ?: "Failed to load chat history."))
+                }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                    initialValue = UiState.Loading
+                )
+        } else {
+            _localChatMessages
+                .map<List<ChatMessageRecord>, UiState<List<ChatMessageRecord>>> { UiState.Success(it) }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                    initialValue = UiState.Success(emptyList())
+                )
+        }
 
     private val _gitHubAuthState = MutableStateFlow(
         GitHubAuthUiState(oauthConfigured = gitHubOAuthManager.isOAuthConfigured())
     )
     val gitHubAuthState: StateFlow<GitHubAuthUiState> = _gitHubAuthState.asStateFlow()
+
+    private val _geminiKeyState = MutableStateFlow(loadInitialGeminiKeyState())
+    val geminiKeyState: StateFlow<GeminiKeyUiState> = _geminiKeyState.asStateFlow()
 
     private val _analyzerState = MutableStateFlow(AnalyzerUiState())
     val analyzerState: StateFlow<AnalyzerUiState> = _analyzerState.asStateFlow()
@@ -172,6 +219,102 @@ class DiffCraftViewModel(
     val chatState: StateFlow<ChatUiState> = _chatState.asStateFlow()
 
     private var devicePollingJob: Job? = null
+
+    private fun loadInitialGeminiKeyState(): GeminiKeyUiState {
+        val saved = secureTokenStore.loadGeminiApiKey(currentUserId)
+        return if (!saved.isNullOrBlank()) {
+            GeminiKeyUiState(
+                hasCustomApiKey = true,
+                maskedKeyPreview = maskSecret(saved),
+                statusMessage = "Using your encrypted Gemini API key"
+            )
+        } else {
+            GeminiKeyUiState(hasCustomApiKey = false)
+        }
+    }
+
+    private fun maskSecret(secret: String): String {
+        val trimmed = secret.trim()
+        if (trimmed.length <= 8) return "••••••••"
+        return "${trimmed.take(4)}••••${trimmed.takeLast(4)}"
+    }
+
+    fun getSavedCustomGitHubClientId(): String =
+        secureTokenStore.loadCustomGitHubClientId(currentUserId).orEmpty()
+
+    fun saveCustomGitHubClientId(rawClientId: String) {
+        val cleaned = rawClientId.trim()
+        secureTokenStore.saveCustomGitHubClientId(currentUserId, cleaned)
+        _gitHubAuthState.update {
+            it.copy(
+                oauthConfigured = gitHubOAuthManager.isOAuthConfigured(),
+                authError = null
+            )
+        }
+    }
+
+    fun connectGitHubWithPersonalToken(rawToken: String) {
+        val token = rawToken.trim()
+        if (token.length < 10) {
+            _gitHubAuthState.update {
+                it.copy(authError = "Paste a valid GitHub Personal Access Token (ghp_... or github_pat_...).")
+            }
+            return
+        }
+        cancelDeviceFlow()
+        _gitHubAuthState.update { it.copy(isConnecting = true, authError = null) }
+        viewModelScope.launch {
+            finalizeGitHubOAuthSession(accessToken = token, scope = "personal_access_token")
+        }
+    }
+
+    fun saveAndTestGeminiApiKey(rawApiKey: String) {
+        val key = rawApiKey.trim()
+        if (key.length < 12) {
+            _geminiKeyState.update {
+                it.copy(errorMessage = "Please paste a valid Gemini API key from Google AI Studio.", statusMessage = null)
+            }
+            return
+        }
+        _geminiKeyState.update { it.copy(isTesting = true, errorMessage = null, statusMessage = null) }
+        viewModelScope.launch {
+            val testResult = geminiService.testUserApiKey(key)
+            testResult.fold(
+                onSuccess = { msg ->
+                    secureTokenStore.saveGeminiApiKey(currentUserId, key)
+                    _geminiKeyState.update {
+                        it.copy(
+                            hasCustomApiKey = true,
+                            maskedKeyPreview = maskSecret(key),
+                            isTesting = false,
+                            statusMessage = msg,
+                            errorMessage = null
+                        )
+                    }
+                    _analyzerState.update {
+                        it.copy(statusBanner = "Gemini API key verified & encrypted on-device.", errorMessage = null)
+                    }
+                },
+                onFailure = { e ->
+                    _geminiKeyState.update {
+                        it.copy(
+                            isTesting = false,
+                            errorMessage = e.localizedMessage ?: "API key test failed.",
+                            statusMessage = null
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun clearGeminiApiKey() {
+        secureTokenStore.clearGeminiApiKey(currentUserId)
+        _geminiKeyState.value = GeminiKeyUiState(
+            hasCustomApiKey = false,
+            statusMessage = "Switched back to built-in Firebase AI (free tier)."
+        )
+    }
 
     init {
         restoreSavedGitHubSession()
@@ -759,26 +902,41 @@ class DiffCraftViewModel(
                 performanceTips = aiResult.performanceTips
             )
 
-            val saveResult = firestoreRepository.saveReview(reviewRecord)
-            val savedId = saveResult.getOrNull()
             val engineTag = if (aiResult.fromCache) {
                 "${aiResult.modelUsed} • cached"
             } else {
                 aiResult.modelUsed
             }
 
-            _analyzerState.update {
-                it.copy(
-                    isAnalyzingAi = false,
-                    quickTldr = aiResult.tldr.ifBlank { null },
-                    activeReview = reviewRecord.copy(id = savedId.orEmpty()),
-                    savedReviewId = savedId,
-                    statusBanner = if (savedId != null) {
-                        "Review complete ($engineTag) & synced (${aiResult.refactors.size} refactors, ${mergedFindings.size} security, ${aiResult.performanceTips.size} perf tips)."
-                    } else {
-                        "Review complete ($engineTag; cloud sync warning: ${saveResult.exceptionOrNull()?.localizedMessage ?: "retry later"})."
-                    }
-                )
+            if (firestoreRepository != null) {
+                val saveResult = firestoreRepository.saveReview(reviewRecord)
+                val savedId = saveResult.getOrNull()
+                _analyzerState.update {
+                    it.copy(
+                        isAnalyzingAi = false,
+                        quickTldr = aiResult.tldr.ifBlank { null },
+                        activeReview = reviewRecord.copy(id = savedId.orEmpty()),
+                        savedReviewId = savedId,
+                        statusBanner = if (savedId != null) {
+                            "Review complete ($engineTag) & synced (${aiResult.refactors.size} refactors, ${mergedFindings.size} security, ${aiResult.performanceTips.size} perf tips)."
+                        } else {
+                            "Review complete ($engineTag; cloud sync warning: ${saveResult.exceptionOrNull()?.localizedMessage ?: "retry later"})."
+                        }
+                    )
+                }
+            } else {
+                val localId = "local_${System.currentTimeMillis()}"
+                val stored = reviewRecord.copy(id = localId)
+                _localReviews.update { listOf(stored) + it }
+                _analyzerState.update {
+                    it.copy(
+                        isAnalyzingAi = false,
+                        quickTldr = aiResult.tldr.ifBlank { null },
+                        activeReview = stored,
+                        savedReviewId = localId,
+                        statusBanner = "Review complete ($engineTag • local session: ${aiResult.refactors.size} refactors, ${mergedFindings.size} security, ${aiResult.performanceTips.size} perf tips)."
+                    )
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -807,7 +965,13 @@ class DiffCraftViewModel(
                 )
                 val savedId = _analyzerState.value.savedReviewId ?: review.id.ifBlank { null }
                 if (!savedId.isNullOrBlank()) {
-                    firestoreRepository.attachGroundingSummary(savedId, advisory.summaryText)
+                    if (firestoreRepository != null) {
+                        firestoreRepository.attachGroundingSummary(savedId, advisory.summaryText)
+                    } else {
+                        _localReviews.update { list ->
+                            list.map { if (it.id == savedId) it.copy(groundingSummary = advisory.summaryText) else it }
+                        }
+                    }
                 }
                 _analyzerState.update {
                     it.copy(
@@ -860,28 +1024,46 @@ class DiffCraftViewModel(
             description = _analyzerState.value.browsedRepoDescription
         )
         viewModelScope.launch {
-            firestoreRepository.saveTrackedRepo(repo).fold(
-                onSuccess = {
-                    _analyzerState.update { it.copy(statusBanner = "Tracked $fullName in your cloud workspace.") }
-                },
-                onFailure = { e ->
-                    _analyzerState.update { it.copy(errorMessage = e.localizedMessage ?: "Could not save repository.") }
+            if (firestoreRepository != null) {
+                firestoreRepository.saveTrackedRepo(repo).fold(
+                    onSuccess = {
+                        _analyzerState.update { it.copy(statusBanner = "Tracked $fullName in your cloud workspace.") }
+                    },
+                    onFailure = { e ->
+                        _analyzerState.update { it.copy(errorMessage = e.localizedMessage ?: "Could not save repository.") }
+                    }
+                )
+            } else {
+                val localRepo = repo.copy(id = "repo_${fullName.lowercase()}")
+                _localTrackedRepos.update { list ->
+                    if (list.any { it.fullName.equals(fullName, ignoreCase = true) }) list else listOf(localRepo) + list
                 }
-            )
+                _analyzerState.update { it.copy(statusBanner = "Tracked $fullName in local workspace.") }
+            }
         }
     }
 
     fun deleteTrackedRepo(repoId: String) {
         viewModelScope.launch {
-            firestoreRepository.deleteTrackedRepo(repoId)
+            if (firestoreRepository != null) {
+                firestoreRepository.deleteTrackedRepo(repoId)
+            } else {
+                _localTrackedRepos.update { list -> list.filterNot { it.id == repoId } }
+            }
         }
     }
 
     fun toggleBookmark(record: CodeReviewRecord) {
         if (record.id.isBlank()) return
         viewModelScope.launch {
-            firestoreRepository.toggleBookmark(record.id, !record.bookmarked).onFailure { e ->
-                _analyzerState.update { it.copy(errorMessage = e.localizedMessage ?: "Failed to update bookmark.") }
+            if (firestoreRepository != null) {
+                firestoreRepository.toggleBookmark(record.id, !record.bookmarked).onFailure { e ->
+                    _analyzerState.update { it.copy(errorMessage = e.localizedMessage ?: "Failed to update bookmark.") }
+                }
+            } else {
+                _localReviews.update { list ->
+                    list.map { if (it.id == record.id) it.copy(bookmarked = !it.bookmarked) else it }
+                }
             }
         }
     }
@@ -889,27 +1071,43 @@ class DiffCraftViewModel(
     fun updateReviewNotes(reviewId: String, notes: String) {
         if (reviewId.isBlank()) return
         viewModelScope.launch {
-            firestoreRepository.updateNotes(reviewId, notes).fold(
-                onSuccess = {
-                    _analyzerState.update { state ->
-                        val updatedActive = if (state.activeReview?.id == reviewId) {
-                            state.activeReview.copy(notes = notes)
-                        } else state.activeReview
-                        state.copy(activeReview = updatedActive, statusBanner = "Review notes saved.")
+            if (firestoreRepository != null) {
+                firestoreRepository.updateNotes(reviewId, notes).fold(
+                    onSuccess = {
+                        _analyzerState.update { state ->
+                            val updatedActive = if (state.activeReview?.id == reviewId) {
+                                state.activeReview.copy(notes = notes)
+                            } else state.activeReview
+                            state.copy(activeReview = updatedActive, statusBanner = "Review notes saved.")
+                        }
+                    },
+                    onFailure = { e ->
+                        _analyzerState.update { it.copy(errorMessage = e.localizedMessage ?: "Failed to save notes.") }
                     }
-                },
-                onFailure = { e ->
-                    _analyzerState.update { it.copy(errorMessage = e.localizedMessage ?: "Failed to save notes.") }
+                )
+            } else {
+                _localReviews.update { list ->
+                    list.map { if (it.id == reviewId) it.copy(notes = notes) else it }
                 }
-            )
+                _analyzerState.update { state ->
+                    val updatedActive = if (state.activeReview?.id == reviewId) {
+                        state.activeReview.copy(notes = notes)
+                    } else state.activeReview
+                    state.copy(activeReview = updatedActive, statusBanner = "Review notes saved locally.")
+                }
+            }
         }
     }
 
     fun deleteReview(reviewId: String) {
         if (reviewId.isBlank()) return
         viewModelScope.launch {
-            firestoreRepository.deleteReview(reviewId).onFailure { e ->
-                _analyzerState.update { it.copy(errorMessage = e.localizedMessage ?: "Failed to delete review.") }
+            if (firestoreRepository != null) {
+                firestoreRepository.deleteReview(reviewId).onFailure { e ->
+                    _analyzerState.update { it.copy(errorMessage = e.localizedMessage ?: "Failed to delete review.") }
+                }
+            } else {
+                _localReviews.update { list -> list.filterNot { it.id == reviewId } }
             }
         }
     }
@@ -929,11 +1127,23 @@ class DiffCraftViewModel(
         _chatState.update { it.copy(isStreaming = true, streamingReply = "", errorMessage = null) }
 
         viewModelScope.launch {
-            firestoreRepository.saveChatMessage(
-                role = "user",
-                text = message,
-                contextTitle = contextTitle
-            )
+            if (firestoreRepository != null) {
+                firestoreRepository.saveChatMessage(
+                    role = "user",
+                    text = message,
+                    contextTitle = contextTitle
+                )
+            } else {
+                _localChatMessages.update {
+                    it + ChatMessageRecord(
+                        id = "u_${System.currentTimeMillis()}",
+                        userId = currentUserId,
+                        role = "user",
+                        text = message,
+                        contextTitle = contextTitle
+                    )
+                }
+            }
 
             val accumulator = StringBuilder()
             try {
@@ -950,11 +1160,23 @@ class DiffCraftViewModel(
                 }
                 val finalReply = accumulator.toString().trim()
                 if (finalReply.isNotBlank()) {
-                    firestoreRepository.saveChatMessage(
-                        role = "model",
-                        text = finalReply,
-                        contextTitle = contextTitle
-                    )
+                    if (firestoreRepository != null) {
+                        firestoreRepository.saveChatMessage(
+                            role = "model",
+                            text = finalReply,
+                            contextTitle = contextTitle
+                        )
+                    } else {
+                        _localChatMessages.update {
+                            it + ChatMessageRecord(
+                                id = "m_${System.currentTimeMillis()}",
+                                userId = currentUserId,
+                                role = "model",
+                                text = finalReply,
+                                contextTitle = contextTitle
+                            )
+                        }
+                    }
                     _chatState.update { it.copy(isStreaming = false, streamingReply = "") }
                 } else {
                     _chatState.update {
@@ -993,7 +1215,11 @@ class DiffCraftViewModel(
         val currentMessages = (chatMessagesState.value as? UiState.Success)?.data.orEmpty()
         if (currentMessages.isEmpty()) return
         viewModelScope.launch {
-            firestoreRepository.clearChatHistory(currentMessages.map { it.id })
+            if (firestoreRepository != null) {
+                firestoreRepository.clearChatHistory(currentMessages.map { it.id })
+            } else {
+                _localChatMessages.value = emptyList()
+            }
         }
     }
 

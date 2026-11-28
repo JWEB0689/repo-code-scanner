@@ -15,9 +15,9 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.outlined.Chat
-import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.CallMerge
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DarkMode
@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.outlined.CallMerge
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Dashboard
@@ -98,14 +99,14 @@ private enum class MainTab(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainShell(
-    currentUser: FirebaseUser,
+    currentUser: FirebaseUser?,
     pendingOAuthCallbackUri: Uri?,
     onOAuthCallbackConsumed: () -> Unit,
     isDarkTheme: Boolean,
     onToggleTheme: () -> Unit,
     onSignedOut: () -> Unit
 ) {
-    val uid = currentUser.uid
+    val uid = currentUser?.uid ?: "local_device_user"
     val viewModel: DiffCraftViewModel = viewModel(
         key = uid,
         factory = viewModelFactory {
@@ -113,14 +114,26 @@ fun MainShell(
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(databaseId)
+                val secureTokenStore = SecureTokenStore(app)
+                // Zero-trust rule: only access Firestore when authenticated via Google Sign-In
+                val firestoreRepo = if (currentUser != null) {
+                    runCatching {
+                        val databaseId = app.getString(R.string.firestore_database_id)
+                        FirestoreRepository(FirebaseFirestore.getInstance(databaseId))
+                    }.getOrNull()
+                } else {
+                    null
+                }
                 DiffCraftViewModel(
-                    firestoreRepository = FirestoreRepository(db),
+                    firestoreRepository = firestoreRepo,
                     gitHubRepository = GitHubRepository(),
-                    gitHubOAuthManager = GitHubOAuthManager(),
-                    secureTokenStore = SecureTokenStore(app),
-                    geminiService = GeminiCodeReviewService(),
+                    gitHubOAuthManager = GitHubOAuthManager(
+                        customClientIdProvider = { secureTokenStore.loadCustomGitHubClientId(uid) }
+                    ),
+                    secureTokenStore = secureTokenStore,
+                    geminiService = GeminiCodeReviewService(
+                        userGeminiApiKeyProvider = { secureTokenStore.loadGeminiApiKey(uid) }
+                    ),
                     currentUserId = uid
                 )
             }
@@ -129,6 +142,7 @@ fun MainShell(
 
     val analyzerState by viewModel.analyzerState.collectAsStateWithLifecycle()
     val gitHubAuthState by viewModel.gitHubAuthState.collectAsStateWithLifecycle()
+    val geminiKeyState by viewModel.geminiKeyState.collectAsStateWithLifecycle()
     val chatState by viewModel.chatState.collectAsStateWithLifecycle()
     val reviewsState by viewModel.reviewsState.collectAsStateWithLifecycle()
     val trackedReposState by viewModel.trackedReposState.collectAsStateWithLifecycle()
@@ -141,6 +155,12 @@ fun MainShell(
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     var showHistoryScreen by rememberSaveable { mutableStateOf(false) }
     var showGitHubOAuthDialog by remember { mutableStateOf(false) }
+    var connectionsDialogInitialTab by remember { mutableIntStateOf(0) }
+
+    fun openConnectionsDialog(tab: Int = 0) {
+        connectionsDialogInitialTab = tab
+        showGitHubOAuthDialog = true
+    }
 
     BackHandler(enabled = showHistoryScreen) {
         showHistoryScreen = false
@@ -162,6 +182,11 @@ fun MainShell(
     if (showGitHubOAuthDialog) {
         GitHubOAuthDialog(
             authState = gitHubAuthState,
+            geminiKeyState = geminiKeyState,
+            savedCustomGitHubClientId = viewModel.getSavedCustomGitHubClientId(),
+            initialTab = connectionsDialogInitialTab,
+            onConnectGitHubToken = viewModel::connectGitHubWithPersonalToken,
+            onSaveCustomGitHubClientId = viewModel::saveCustomGitHubClientId,
             onStartBrowserOAuth = {
                 viewModel.buildBrowserOAuthUri().onSuccess { authUri ->
                     runCatching {
@@ -179,6 +204,11 @@ fun MainShell(
             onDisconnect = {
                 viewModel.disconnectGitHub()
                 scope.launch { snackbarHostState.showSnackbar("GitHub account disconnected") }
+            },
+            onSaveAndTestGeminiKey = viewModel::saveAndTestGeminiApiKey,
+            onClearGeminiKey = {
+                viewModel.clearGeminiApiKey()
+                scope.launch { snackbarHostState.showSnackbar("Custom Gemini API key removed") }
             },
             onDismiss = { showGitHubOAuthDialog = false },
             onCopiedNotice = { msg ->
@@ -202,11 +232,19 @@ fun MainShell(
                                 style = MaterialTheme.typography.titleLarge,
                                 color = MaterialTheme.colorScheme.onBackground
                             )
+                            val workspaceSubtitle = buildString {
+                                append(
+                                    gitHubAuthState.session?.let { "GitHub @${it.login}" }
+                                        ?: currentUser?.email
+                                        ?: currentUser?.displayName
+                                        ?: "Local Mode · API Keys"
+                                )
+                                if (geminiKeyState.hasCustomApiKey) {
+                                    append(" · Gemini Key")
+                                }
+                            }
                             Text(
-                                text = gitHubAuthState.session?.let { "GitHub @${it.login}" }
-                                    ?: currentUser.email
-                                    ?: currentUser.displayName
-                                    ?: "Authenticated Workspace",
+                                text = workspaceSubtitle,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -225,14 +263,17 @@ fun MainShell(
                             )
                         }
                         IconButton(
-                            onClick = { showGitHubOAuthDialog = true },
-                            modifier = Modifier.testTag("github_oauth_settings_button")
+                            onClick = { openConnectionsDialog(0) },
+                            modifier = Modifier.testTag("connections_keys_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.AccountCircle,
-                                contentDescription = "GitHub OAuth2 account",
-                                tint = if (gitHubAuthState.session != null) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant
+                                imageVector = Icons.Filled.VpnKey,
+                                contentDescription = "Connections and API keys",
+                                tint = if (gitHubAuthState.session != null || geminiKeyState.hasCustomApiKey) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
                             )
                         }
                         IconButton(
@@ -246,18 +287,26 @@ fun MainShell(
                         }
                         IconButton(
                             onClick = {
-                                viewModel.disconnectGitHub()
-                                signOut(
-                                    credentialManager = credentialManager,
-                                    scope = scope,
-                                    onSignOutComplete = onSignedOut
-                                )
+                                if (currentUser != null) {
+                                    viewModel.disconnectGitHub()
+                                    signOut(
+                                        credentialManager = credentialManager,
+                                        scope = scope,
+                                        onSignOutComplete = onSignedOut
+                                    )
+                                } else {
+                                    onSignedOut()
+                                }
                             },
                             modifier = Modifier.testTag("sign_out_button")
                         ) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Logout,
-                                contentDescription = "Sign out"
+                                imageVector = if (currentUser != null) {
+                                    Icons.AutoMirrored.Filled.Logout
+                                } else {
+                                    Icons.AutoMirrored.Filled.Login
+                                },
+                                contentDescription = if (currentUser != null) "Sign out" else "Sign in with Google"
                             )
                         }
                     },
@@ -344,6 +393,7 @@ fun MainShell(
                         MainTab.DASHBOARD -> DashboardScreen(
                             analyzerState = analyzerState,
                             gitHubAuthState = gitHubAuthState,
+                            geminiKeyState = geminiKeyState,
                             reviews = reviews,
                             onSelectReview = viewModel::loadReviewIntoWorkspace,
                             onOpenAnalyzer = { selectedTabIndex = MainTab.ANALYZE.ordinal },
@@ -354,6 +404,8 @@ fun MainShell(
                             onVerifyWithSearch = viewModel::verifyActiveReviewWithGoogleSearch,
                             onOpenSecurityLab = { selectedTabIndex = MainTab.SECURITY.ordinal },
                             onOpenChat = { selectedTabIndex = MainTab.CHAT.ordinal },
+                            onOpenGitHubConnect = { openConnectionsDialog(0) },
+                            onOpenGeminiKeySetup = { openConnectionsDialog(1) },
                             onCopiedNotice = { msg ->
                                 scope.launch { snackbarHostState.showSnackbar(msg) }
                             }
@@ -362,7 +414,7 @@ fun MainShell(
                         MainTab.PULL_REQUESTS -> PullRequestsScreen(
                             gitHubAuthState = gitHubAuthState,
                             isAnalyzingPr = analyzerState.isFetchingGitHub || analyzerState.isAnalyzingAi,
-                            onOpenGitHubOAuth = { showGitHubOAuthDialog = true },
+                            onOpenGitHubOAuth = { openConnectionsDialog(0) },
                             onRefreshWorkspace = viewModel::refreshAuthenticatedGitHubWorkspace,
                             onRefreshRecentPrs = viewModel::refreshRecentPullRequests,
                             onSelectStateFilter = viewModel::setPrStateFilter,
@@ -379,7 +431,7 @@ fun MainShell(
                             state = analyzerState,
                             gitHubAuthState = gitHubAuthState,
                             trackedRepos = trackedRepos,
-                            onOpenGitHubOAuth = { showGitHubOAuthDialog = true },
+                            onOpenGitHubOAuth = { openConnectionsDialog(0) },
                             onRefreshMyGitHub = viewModel::refreshAuthenticatedGitHubWorkspace,
                             onGitHubInputChange = viewModel::updateGitHubInput,
                             onInspectGitHub = viewModel::inspectGitHubTarget,

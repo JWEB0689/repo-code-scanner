@@ -84,25 +84,39 @@ fun AppContent(
     isDarkTheme: Boolean,
     onToggleTheme: () -> Unit
 ) {
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    val firebaseAuth = remember { runCatching { Firebase.auth }.getOrNull() }
+    var currentUser by remember { mutableStateOf(runCatching { firebaseAuth?.currentUser }.getOrNull()) }
+    var useLocalMode by rememberSaveable { mutableStateOf(false) }
 
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
+    DisposableEffect(firebaseAuth) {
+        if (firebaseAuth == null) {
+            onDispose { }
+        } else {
+            val listener = FirebaseAuth.AuthStateListener { auth ->
+                currentUser = auth.currentUser
+                if (auth.currentUser != null) {
+                    useLocalMode = false
+                }
+            }
+            firebaseAuth.addAuthStateListener(listener)
+            onDispose { firebaseAuth.removeAuthStateListener(listener) }
         }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
     }
 
     val user = currentUser
-    if (user == null) {
+    if (user == null && !useLocalMode) {
         AuthScreen(
             onAuthSuccess = {
-                currentUser = Firebase.auth.currentUser
+                currentUser = runCatching { firebaseAuth?.currentUser }.getOrNull()
+                useLocalMode = false
+            },
+            onContinueLocally = {
+                useLocalMode = true
             }
         )
     } else {
-        key(user.uid) {
+        val sessionKey = user?.uid ?: "local_device_user"
+        key(sessionKey) {
             MainShell(
                 currentUser = user,
                 pendingOAuthCallbackUri = pendingOAuthCallbackUri,
@@ -111,6 +125,7 @@ fun AppContent(
                 onToggleTheme = onToggleTheme,
                 onSignedOut = {
                     currentUser = null
+                    useLocalMode = false
                 }
             )
         }
