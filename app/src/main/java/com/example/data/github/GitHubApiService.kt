@@ -6,6 +6,10 @@ import com.example.data.model.PrFileChange
 import com.squareup.moshi.Json
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.HttpException
@@ -35,6 +39,7 @@ data class GitHubPullRequestDto(
     @Json(name = "draft") val draft: Boolean = false,
     @Json(name = "html_url") val htmlUrl: String = "",
     @Json(name = "updated_at") val updatedAt: String = "",
+    @Json(name = "merged_at") val mergedAt: String? = null,
     @Json(name = "additions") val additions: Int = 0,
     @Json(name = "deletions") val deletions: Int = 0,
     @Json(name = "changed_files") val changedFiles: Int = 0,
@@ -70,6 +75,7 @@ data class GitHubSearchIssueItemDto(
     @Json(name = "title") val title: String = "",
     @Json(name = "state") val state: String = "open",
     @Json(name = "draft") val draft: Boolean = false,
+    @Json(name = "html_url") val htmlUrl: String = "",
     @Json(name = "updated_at") val updatedAt: String = "",
     @Json(name = "repository_url") val repositoryUrl: String = "",
     @Json(name = "user") val user: GitHubUserDto? = null
@@ -118,6 +124,8 @@ interface GitHubRestApi {
         @Path("owner") owner: String,
         @Path("repo") repo: String,
         @Query("state") state: String = "open",
+        @Query("sort") sort: String = "updated",
+        @Query("direction") direction: String = "desc",
         @Query("per_page") perPage: Int = 15,
         @Header("Authorization") authHeader: String? = null
     ): List<GitHubPullRequestDto>
@@ -256,23 +264,156 @@ class GitHubRepository {
             query = "is:pr is:open involves:$safeLogin",
             authHeader = "Bearer ${accessToken.trim()}"
         )
-        response.items.mapNotNull { item ->
-            // repository_url format: https://api.github.com/repos/{owner}/{repo}
-            val segments = item.repositoryUrl.substringAfter("/repos/", "").split("/")
-            if (segments.size < 2) return@mapNotNull null
-            GitHubPrSummaryItem(
-                owner = segments[0],
-                repo = segments[1],
-                number = item.number,
-                title = item.title,
-                authorLogin = item.user?.login ?: safeLogin,
-                authorAvatarUrl = item.user?.avatarUrl.orEmpty(),
-                updatedAt = item.updatedAt,
-                state = item.state,
-                draft = item.draft
-            )
+        response.items.mapNotNull { item -> mapSearchIssueItem(item, safeLogin) }
+    }.recoverCatching { throw mapHttpError(it) }
+
+    suspend fun listRecentPullRequestsForRepo(
+        owner: String,
+        repo: String,
+        state: String = "all",
+        accessToken: String
+    ): Result<List<GitHubPrSummaryItem>> = runCatching {
+        val safeState = if (state in setOf("open", "closed", "all")) state else "all"
+        api.listPullRequests(
+            owner = owner.trim(),
+            repo = repo.trim(),
+            state = safeState,
+            sort = "updated",
+            direction = "desc",
+            perPage = 25,
+            authHeader = "Bearer ${accessToken.trim()}"
+        ).map { dto -> mapPullRequestDto(owner, repo, dto) }
+    }.recoverCatching { throw mapHttpError(it) }
+
+    suspend fun listRecentPullRequestsFromUserRepos(
+        accessToken: String,
+        login: String,
+        repos: List<GitHubUserRepoSummary>,
+        state: String = "all"
+    ): Result<List<GitHubPrSummaryItem>> = runCatching {
+        val safeState = if (state in setOf("open", "closed", "all")) state else "all"
+        val authHeader = "Bearer ${accessToken.trim()}"
+        val safeLogin = login.trim().replace(Regex("[^A-Za-z0-9\\-]"), "")
+        val targetRepos = repos.take(8)
+
+        coroutineScope {
+            val repoJobs = targetRepos.map { repo ->
+                async {
+                    try {
+                        Result.success(
+                            api.listPullRequests(
+                                owner = repo.owner,
+                                repo = repo.name,
+                                state = safeState,
+                                sort = "updated",
+                                direction = "desc",
+                                perPage = 8,
+                                authHeader = authHeader
+                            ).map { dto -> mapPullRequestDto(repo.owner, repo.name, dto) }
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                }
+            }
+
+            val searchJob = async {
+                if (safeLogin.isBlank()) {
+                    Result.success(emptyList())
+                } else {
+                    try {
+                        val stateQualifier = when (safeState) {
+                            "open" -> " is:open"
+                            "closed" -> " is:closed"
+                            else -> ""
+                        }
+                        val response = api.searchPullRequests(
+                            query = "is:pr$stateQualifier involves:$safeLogin",
+                            sort = "updated",
+                            perPage = 20,
+                            authHeader = authHeader
+                        )
+                        Result.success(response.items.mapNotNull { mapSearchIssueItem(it, safeLogin) })
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                }
+            }
+
+            val repoResults = repoJobs.awaitAll()
+            val searchResult = searchJob.await()
+
+            val allResults = repoResults + searchResult
+            val anySuccess = allResults.any { it.isSuccess }
+            if (!anySuccess) {
+                val firstErr = allResults.firstNotNullOfOrNull { it.exceptionOrNull() }
+                if (firstErr != null) throw firstErr
+            }
+
+            val mergedByKey = LinkedHashMap<String, GitHubPrSummaryItem>()
+            // Prefer detailed /pulls entries first (they include branches and merged status)
+            repoResults.forEach { res ->
+                res.getOrNull().orEmpty().forEach { item ->
+                    val key = "${item.owner.lowercase()}/${item.repo.lowercase()}#${item.number}"
+                    mergedByKey[key] = item
+                }
+            }
+            searchResult.getOrNull().orEmpty().forEach { item ->
+                val key = "${item.owner.lowercase()}/${item.repo.lowercase()}#${item.number}"
+                if (!mergedByKey.containsKey(key)) {
+                    mergedByKey[key] = item
+                }
+            }
+
+            mergedByKey.values.sortedByDescending { it.updatedAt }
         }
     }.recoverCatching { throw mapHttpError(it) }
+
+    private fun mapPullRequestDto(
+        owner: String,
+        repo: String,
+        dto: GitHubPullRequestDto
+    ): GitHubPrSummaryItem = GitHubPrSummaryItem(
+        owner = owner,
+        repo = repo,
+        number = dto.number,
+        title = dto.title,
+        authorLogin = dto.user?.login ?: "unknown",
+        authorAvatarUrl = dto.user?.avatarUrl.orEmpty(),
+        updatedAt = dto.updatedAt,
+        state = dto.state,
+        draft = dto.draft,
+        headBranch = dto.head?.ref.orEmpty(),
+        baseBranch = dto.base?.ref.orEmpty(),
+        htmlUrl = dto.htmlUrl.ifBlank { "https://github.com/$owner/$repo/pull/${dto.number}" },
+        merged = !dto.mergedAt.isNullOrBlank()
+    )
+
+    private fun mapSearchIssueItem(
+        item: GitHubSearchIssueItemDto,
+        fallbackLogin: String
+    ): GitHubPrSummaryItem? {
+        val segments = item.repositoryUrl.substringAfter("/repos/", "").split("/")
+        if (segments.size < 2) return null
+        val owner = segments[0]
+        val repo = segments[1]
+        return GitHubPrSummaryItem(
+            owner = owner,
+            repo = repo,
+            number = item.number,
+            title = item.title,
+            authorLogin = item.user?.login ?: fallbackLogin,
+            authorAvatarUrl = item.user?.avatarUrl.orEmpty(),
+            updatedAt = item.updatedAt,
+            state = item.state,
+            draft = item.draft,
+            htmlUrl = item.htmlUrl.ifBlank { "https://github.com/$owner/$repo/pull/${item.number}" }
+        )
+    }
 
     suspend fun fetchRepositoryInfo(
         owner: String,
@@ -288,19 +429,7 @@ class GitHubRepository {
         token: String? = null
     ): Result<List<GitHubPrSummaryItem>> = runCatching {
         api.listPullRequests(owner, repo, state = "open", perPage = 15, authHeader = formatAuthHeader(token))
-            .map { dto ->
-                GitHubPrSummaryItem(
-                    owner = owner,
-                    repo = repo,
-                    number = dto.number,
-                    title = dto.title,
-                    authorLogin = dto.user?.login ?: "unknown",
-                    authorAvatarUrl = dto.user?.avatarUrl.orEmpty(),
-                    updatedAt = dto.updatedAt,
-                    state = dto.state,
-                    draft = dto.draft
-                )
-            }
+            .map { dto -> mapPullRequestDto(owner, repo, dto) }
     }.recoverCatching { throw mapHttpError(it) }
 
     suspend fun fetchPullRequestWithFiles(

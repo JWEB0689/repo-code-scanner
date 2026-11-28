@@ -46,6 +46,12 @@ sealed interface UiState<out T> {
     data class Error(val message: String) : UiState<Nothing>
 }
 
+enum class PrStateFilter(val apiValue: String, val label: String) {
+    ALL("all", "All"),
+    OPEN("open", "Open"),
+    CLOSED("closed", "Closed")
+}
+
 data class GitHubAuthUiState(
     val oauthConfigured: Boolean = false,
     val session: GitHubOAuthSession? = null,
@@ -54,6 +60,12 @@ data class GitHubAuthUiState(
     val isLoadingMyRepos: Boolean = false,
     val myRepos: List<GitHubUserRepoSummary> = emptyList(),
     val myOpenPrs: List<GitHubPrSummaryItem> = emptyList(),
+    val recentPullRequests: List<GitHubPrSummaryItem> = emptyList(),
+    val isLoadingRecentPrs: Boolean = false,
+    val selectedPrStateFilter: PrStateFilter = PrStateFilter.ALL,
+    val selectedRepoFilter: String? = null,
+    val prSearchQuery: String = "",
+    val prFeedError: String? = null,
     val authError: String? = null
 )
 
@@ -292,30 +304,152 @@ class DiffCraftViewModel(
 
     fun refreshAuthenticatedGitHubWorkspace() {
         val session = _gitHubAuthState.value.session ?: return
-        _gitHubAuthState.update { it.copy(isLoadingMyRepos = true, authError = null) }
+        val stateFilter = _gitHubAuthState.value.selectedPrStateFilter
+        val repoFilter = _gitHubAuthState.value.selectedRepoFilter
+        _gitHubAuthState.update {
+            it.copy(
+                isLoadingMyRepos = true,
+                isLoadingRecentPrs = true,
+                authError = null,
+                prFeedError = null
+            )
+        }
         viewModelScope.launch {
             val reposDeferred = async {
                 gitHubRepository.listAuthenticatedUserRepositories(session.accessToken)
             }
-            val prsDeferred = async {
+            val openPrsDeferred = async {
                 gitHubRepository.listAuthenticatedUserOpenPullRequests(session.accessToken, session.login)
             }
             val reposResult = reposDeferred.await()
-            val prsResult = prsDeferred.await()
+            val openPrsResult = openPrsDeferred.await()
 
             val repos = reposResult.getOrElse { emptyList() }
-            val prs = prsResult.getOrElse { emptyList() }
-            val err = reposResult.exceptionOrNull() ?: prsResult.exceptionOrNull()
+            val openPrs = openPrsResult.getOrElse { emptyList() }
+            val workspaceErr = reposResult.exceptionOrNull() ?: openPrsResult.exceptionOrNull()
+
+            // Clear repo filter if the previously selected repo is no longer in the synced list
+            val effectiveRepoFilter = repoFilter?.takeIf { selected ->
+                repos.any { it.fullName.equals(selected, ignoreCase = true) }
+            }
 
             _gitHubAuthState.update {
                 it.copy(
                     isLoadingMyRepos = false,
                     myRepos = repos,
-                    myOpenPrs = prs,
-                    authError = err?.localizedMessage
+                    myOpenPrs = openPrs,
+                    selectedRepoFilter = effectiveRepoFilter,
+                    authError = workspaceErr?.localizedMessage
+                )
+            }
+
+            val recentResult = fetchRecentPrsInternal(
+                accessToken = session.accessToken,
+                login = session.login,
+                repos = repos,
+                stateFilter = stateFilter,
+                repoFilter = effectiveRepoFilter
+            )
+            recentResult.fold(
+                onSuccess = { recentPrs ->
+                    _gitHubAuthState.update {
+                        it.copy(
+                            isLoadingRecentPrs = false,
+                            recentPullRequests = recentPrs,
+                            prFeedError = null
+                        )
+                    }
+                },
+                onFailure = { e ->
+                    _gitHubAuthState.update {
+                        it.copy(
+                            isLoadingRecentPrs = false,
+                            prFeedError = e.localizedMessage ?: "Failed to load recent pull requests."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun refreshRecentPullRequests() {
+        val current = _gitHubAuthState.value
+        val session = current.session ?: return
+        if (current.myRepos.isEmpty()) {
+            refreshAuthenticatedGitHubWorkspace()
+            return
+        }
+        _gitHubAuthState.update { it.copy(isLoadingRecentPrs = true, prFeedError = null) }
+        viewModelScope.launch {
+            val result = fetchRecentPrsInternal(
+                accessToken = session.accessToken,
+                login = session.login,
+                repos = current.myRepos,
+                stateFilter = current.selectedPrStateFilter,
+                repoFilter = current.selectedRepoFilter
+            )
+            result.fold(
+                onSuccess = { prs ->
+                    _gitHubAuthState.update {
+                        it.copy(
+                            isLoadingRecentPrs = false,
+                            recentPullRequests = prs,
+                            prFeedError = null
+                        )
+                    }
+                },
+                onFailure = { e ->
+                    _gitHubAuthState.update {
+                        it.copy(
+                            isLoadingRecentPrs = false,
+                            prFeedError = e.localizedMessage ?: "Unable to fetch recent pull requests."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun setPrStateFilter(filter: PrStateFilter) {
+        if (_gitHubAuthState.value.selectedPrStateFilter == filter) return
+        _gitHubAuthState.update { it.copy(selectedPrStateFilter = filter) }
+        refreshRecentPullRequests()
+    }
+
+    fun setPrRepoFilter(repoFullName: String?) {
+        if (_gitHubAuthState.value.selectedRepoFilter == repoFullName) return
+        _gitHubAuthState.update { it.copy(selectedRepoFilter = repoFullName) }
+        refreshRecentPullRequests()
+    }
+
+    fun updatePrSearchQuery(query: String) {
+        _gitHubAuthState.update { it.copy(prSearchQuery = query) }
+    }
+
+    private suspend fun fetchRecentPrsInternal(
+        accessToken: String,
+        login: String,
+        repos: List<GitHubUserRepoSummary>,
+        stateFilter: PrStateFilter,
+        repoFilter: String?
+    ): Result<List<GitHubPrSummaryItem>> {
+        if (!repoFilter.isNullOrBlank()) {
+            val parts = repoFilter.split("/")
+            if (parts.size == 2) {
+                return gitHubRepository.listRecentPullRequestsForRepo(
+                    owner = parts[0],
+                    repo = parts[1],
+                    state = stateFilter.apiValue,
+                    accessToken = accessToken
                 )
             }
         }
+        return gitHubRepository.listRecentPullRequestsFromUserRepos(
+            accessToken = accessToken,
+            login = login,
+            repos = repos,
+            state = stateFilter.apiValue
+        )
     }
 
     fun disconnectGitHub() {
@@ -329,6 +463,12 @@ class DiffCraftViewModel(
                 deviceChallenge = null,
                 myRepos = emptyList(),
                 myOpenPrs = emptyList(),
+                recentPullRequests = emptyList(),
+                isLoadingRecentPrs = false,
+                selectedPrStateFilter = PrStateFilter.ALL,
+                selectedRepoFilter = null,
+                prSearchQuery = "",
+                prFeedError = null,
                 authError = null
             )
         }

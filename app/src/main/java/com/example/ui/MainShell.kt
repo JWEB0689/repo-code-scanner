@@ -12,20 +12,22 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.CallMerge
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.outlined.CallMerge
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Dashboard
-import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -73,6 +75,7 @@ import com.example.ui.screens.AnalyzeScreen
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.HistoryScreen
+import com.example.ui.screens.PullRequestsScreen
 import com.example.ui.screens.SecurityLabScreen
 import com.example.viewmodel.DiffCraftViewModel
 import com.example.viewmodel.UiState
@@ -86,10 +89,10 @@ private enum class MainTab(
     val unselectedIcon: ImageVector
 ) {
     DASHBOARD("Dashboard", Icons.Filled.Dashboard, Icons.Outlined.Dashboard),
+    PULL_REQUESTS("PRs", Icons.Filled.CallMerge, Icons.Outlined.CallMerge),
     ANALYZE("Analyze", Icons.Filled.Code, Icons.Outlined.Code),
     SECURITY("Security", Icons.Filled.Security, Icons.Outlined.Security),
-    CHAT("AI Chat", Icons.AutoMirrored.Filled.Chat, Icons.AutoMirrored.Outlined.Chat),
-    HISTORY("History", Icons.Filled.History, Icons.Outlined.History)
+    CHAT("AI Chat", Icons.AutoMirrored.Filled.Chat, Icons.AutoMirrored.Outlined.Chat)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -136,7 +139,12 @@ fun MainShell(
     val chatMessages = (chatMessagesState as? UiState.Success)?.data.orEmpty()
 
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
+    var showHistoryScreen by rememberSaveable { mutableStateOf(false) }
     var showGitHubOAuthDialog by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = showHistoryScreen) {
+        showHistoryScreen = false
+    }
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -206,6 +214,17 @@ fun MainShell(
                     },
                     actions = {
                         IconButton(
+                            onClick = { showHistoryScreen = !showHistoryScreen },
+                            modifier = Modifier.testTag("top_bar_history_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.History,
+                                contentDescription = "Review history",
+                                tint = if (showHistoryScreen) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
                             onClick = { showGitHubOAuthDialog = true },
                             modifier = Modifier.testTag("github_oauth_settings_button")
                         ) {
@@ -251,10 +270,13 @@ fun MainShell(
                 if (!useNavRail) {
                     NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                         MainTab.entries.forEachIndexed { idx, tab ->
-                            val selected = selectedTabIndex == idx
+                            val selected = !showHistoryScreen && selectedTabIndex == idx
                             NavigationBarItem(
                                 selected = selected,
-                                onClick = { selectedTabIndex = idx },
+                                onClick = {
+                                    showHistoryScreen = false
+                                    selectedTabIndex = idx
+                                },
                                 icon = {
                                     Icon(
                                         imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -278,10 +300,13 @@ fun MainShell(
                     NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
                         Spacer(modifier = Modifier.height(12.dp))
                         MainTab.entries.forEachIndexed { idx, tab ->
-                            val selected = selectedTabIndex == idx
+                            val selected = !showHistoryScreen && selectedTabIndex == idx
                             NavigationRailItem(
                                 selected = selected,
-                                onClick = { selectedTabIndex = idx },
+                                onClick = {
+                                    showHistoryScreen = false
+                                    selectedTabIndex = idx
+                                },
                                 icon = {
                                     Icon(
                                         imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -296,7 +321,26 @@ fun MainShell(
                 }
 
                 Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                    when (MainTab.entries[selectedTabIndex]) {
+                    if (showHistoryScreen) {
+                        HistoryScreen(
+                            reviews = reviews,
+                            trackedRepos = trackedRepos,
+                            onToggleBookmark = viewModel::toggleBookmark,
+                            onUpdateNotes = viewModel::updateReviewNotes,
+                            onDeleteReview = viewModel::deleteReview,
+                            onOpenInAnalyzer = { record ->
+                                viewModel.loadReviewIntoWorkspace(record)
+                                showHistoryScreen = false
+                                selectedTabIndex = MainTab.DASHBOARD.ordinal
+                            },
+                            onBrowseTrackedRepo = { fullName ->
+                                viewModel.inspectGitHubTarget(fullName)
+                                showHistoryScreen = false
+                                selectedTabIndex = MainTab.ANALYZE.ordinal
+                            },
+                            onDeleteTrackedRepo = viewModel::deleteTrackedRepo
+                        )
+                    } else when (MainTab.entries[selectedTabIndex.coerceIn(0, MainTab.entries.lastIndex)]) {
                         MainTab.DASHBOARD -> DashboardScreen(
                             analyzerState = analyzerState,
                             gitHubAuthState = gitHubAuthState,
@@ -313,6 +357,22 @@ fun MainShell(
                             onCopiedNotice = { msg ->
                                 scope.launch { snackbarHostState.showSnackbar(msg) }
                             }
+                        )
+
+                        MainTab.PULL_REQUESTS -> PullRequestsScreen(
+                            gitHubAuthState = gitHubAuthState,
+                            isAnalyzingPr = analyzerState.isFetchingGitHub || analyzerState.isAnalyzingAi,
+                            onOpenGitHubOAuth = { showGitHubOAuthDialog = true },
+                            onRefreshWorkspace = viewModel::refreshAuthenticatedGitHubWorkspace,
+                            onRefreshRecentPrs = viewModel::refreshRecentPullRequests,
+                            onSelectStateFilter = viewModel::setPrStateFilter,
+                            onSelectRepoFilter = viewModel::setPrRepoFilter,
+                            onSearchQueryChange = viewModel::updatePrSearchQuery,
+                            onReviewPullRequest = { pr ->
+                                viewModel.selectOpenPr(pr)
+                                selectedTabIndex = MainTab.DASHBOARD.ordinal
+                            },
+                            onOpenManualAnalyzer = { selectedTabIndex = MainTab.ANALYZE.ordinal }
                         )
 
                         MainTab.ANALYZE -> AnalyzeScreen(
@@ -354,23 +414,6 @@ fun MainShell(
                                 onClearHistory = viewModel::clearChatHistory
                             )
                         }
-
-                        MainTab.HISTORY -> HistoryScreen(
-                            reviews = reviews,
-                            trackedRepos = trackedRepos,
-                            onToggleBookmark = viewModel::toggleBookmark,
-                            onUpdateNotes = viewModel::updateReviewNotes,
-                            onDeleteReview = viewModel::deleteReview,
-                            onOpenInAnalyzer = { record ->
-                                viewModel.loadReviewIntoWorkspace(record)
-                                selectedTabIndex = MainTab.ANALYZE.ordinal
-                            },
-                            onBrowseTrackedRepo = { fullName ->
-                                viewModel.inspectGitHubTarget(fullName)
-                                selectedTabIndex = MainTab.ANALYZE.ordinal
-                            },
-                            onDeleteTrackedRepo = viewModel::deleteTrackedRepo
-                        )
                     }
                 }
             }

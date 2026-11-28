@@ -287,5 +287,9 @@ data class GitHubPrSummaryItem(
     val authorAvatarUrl: String,
     val updatedAt: String,
     val state: String,
-    val draft: Boolean
+    val draft: Boolean,
+    val headBranch: String = "",
+    val baseBranch: String = "",
+    val htmlUrl: String = "",
+    val merged: Boolean = false
 )
