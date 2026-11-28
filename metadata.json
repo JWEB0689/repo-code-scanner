@@ -1,0 +1,6 @@
+{
+  "name": "DiffCraft",
+  "description": "GitHub pull request analyzer, diff summarizer, security auditor, and performance optimizer powered by Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
