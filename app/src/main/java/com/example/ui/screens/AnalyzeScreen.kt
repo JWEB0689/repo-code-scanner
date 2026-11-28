@@ -261,7 +261,7 @@ fun AnalyzeScreen(
                                 Text(
                                     text = when {
                                         state.isFetchingGitHub -> "Fetching live Pull Request & diffs from GitHub..."
-                                        state.isAnalyzingAi -> "Gemini High-Thinking Refactoring & Security Audit in progress..."
+                                        state.isAnalyzingAi -> "Firebase AI (Gemini Free Tier) reviewing diff, security & performance..."
                                         else -> state.statusBanner.orEmpty()
                                     },
                                     style = MaterialTheme.typography.bodySmall,

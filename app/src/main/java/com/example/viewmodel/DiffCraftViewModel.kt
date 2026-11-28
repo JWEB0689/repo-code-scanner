@@ -722,13 +722,6 @@ class DiffCraftViewModel(
     ) {
         _analyzerState.update { it.copy(isAnalyzingAi = true, errorMessage = null) }
         try {
-            val tldrJob = viewModelScope.launch {
-                val tldr = geminiService.generateQuickTldr(title, diffText)
-                if (!tldr.isNullOrBlank()) {
-                    _analyzerState.update { it.copy(quickTldr = tldr) }
-                }
-            }
-
             val aiResult = geminiService.analyzeDiffDeeply(
                 repoFullName = repoFullName,
                 prTitle = title,
@@ -736,7 +729,6 @@ class DiffCraftViewModel(
                 diffText = diffText,
                 staticFindings = staticFindings
             )
-            tldrJob.join()
 
             val mergedFindings = mergeFindings(staticFindings, aiResult.securityFindings)
             val staticScore = SecurityScannerEngine.calculateSecurityScore(mergedFindings)
@@ -769,16 +761,22 @@ class DiffCraftViewModel(
 
             val saveResult = firestoreRepository.saveReview(reviewRecord)
             val savedId = saveResult.getOrNull()
+            val engineTag = if (aiResult.fromCache) {
+                "${aiResult.modelUsed} • cached"
+            } else {
+                aiResult.modelUsed
+            }
 
             _analyzerState.update {
                 it.copy(
                     isAnalyzingAi = false,
+                    quickTldr = aiResult.tldr.ifBlank { null },
                     activeReview = reviewRecord.copy(id = savedId.orEmpty()),
                     savedReviewId = savedId,
                     statusBanner = if (savedId != null) {
-                        "Deep review complete & synced to cloud (${aiResult.refactors.size} refactors, ${mergedFindings.size} security findings)."
+                        "Review complete ($engineTag) & synced (${aiResult.refactors.size} refactors, ${mergedFindings.size} security, ${aiResult.performanceTips.size} perf tips)."
                     } else {
-                        "Deep review complete (cloud sync warning: ${saveResult.exceptionOrNull()?.localizedMessage ?: "retry later"})."
+                        "Review complete ($engineTag; cloud sync warning: ${saveResult.exceptionOrNull()?.localizedMessage ?: "retry later"})."
                     }
                 )
             }

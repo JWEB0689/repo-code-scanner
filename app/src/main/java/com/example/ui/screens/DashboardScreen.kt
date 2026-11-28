@@ -443,7 +443,7 @@ private fun LiveAnalysisStatusCard(analyzerState: AnalyzerUiState) {
                     text = if (analyzerState.isFetchingGitHub) {
                         "Fetching Pull Request diff from GitHub..."
                     } else {
-                        "Gemini High-Thinking Engine Analyzing Diff..."
+                        "Firebase AI (Gemini Free Tier) analyzing diff..."
                     },
                     style = MaterialTheme.typography.titleSmall,
                     color = Cyan400
