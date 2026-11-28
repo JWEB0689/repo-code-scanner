@@ -19,10 +19,12 @@ import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -69,6 +71,7 @@ import com.example.data.repository.FirestoreRepository
 import com.example.ui.components.GitHubOAuthDialog
 import com.example.ui.screens.AnalyzeScreen
 import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.SecurityLabScreen
 import com.example.viewmodel.DiffCraftViewModel
@@ -82,6 +85,7 @@ private enum class MainTab(
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector
 ) {
+    DASHBOARD("Dashboard", Icons.Filled.Dashboard, Icons.Outlined.Dashboard),
     ANALYZE("Analyze", Icons.Filled.Code, Icons.Outlined.Code),
     SECURITY("Security", Icons.Filled.Security, Icons.Outlined.Security),
     CHAT("AI Chat", Icons.AutoMirrored.Filled.Chat, Icons.AutoMirrored.Outlined.Chat),
@@ -293,6 +297,24 @@ fun MainShell(
 
                 Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                     when (MainTab.entries[selectedTabIndex]) {
+                        MainTab.DASHBOARD -> DashboardScreen(
+                            analyzerState = analyzerState,
+                            gitHubAuthState = gitHubAuthState,
+                            reviews = reviews,
+                            onSelectReview = viewModel::loadReviewIntoWorkspace,
+                            onOpenAnalyzer = { selectedTabIndex = MainTab.ANALYZE.ordinal },
+                            onRunSampleAudit = {
+                                viewModel.loadVulnerableSampleDiff()
+                                viewModel.analyzeCustomDiff()
+                            },
+                            onVerifyWithSearch = viewModel::verifyActiveReviewWithGoogleSearch,
+                            onOpenSecurityLab = { selectedTabIndex = MainTab.SECURITY.ordinal },
+                            onOpenChat = { selectedTabIndex = MainTab.CHAT.ordinal },
+                            onCopiedNotice = { msg ->
+                                scope.launch { snackbarHostState.showSnackbar(msg) }
+                            }
+                        )
+
                         MainTab.ANALYZE -> AnalyzeScreen(
                             state = analyzerState,
                             gitHubAuthState = gitHubAuthState,
