@@ -1,5 +1,7 @@
 package com.example
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -16,31 +18,43 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.auth.AuthScreen
 import com.example.data.configureAppCheck
+import com.example.data.github.GitHubOAuthManager
 import com.example.ui.MainShell
 import com.example.ui.theme.DiffCraftTheme
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
+
+    private val pendingOAuthCallbackUri = MutableStateFlow<Uri?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // STEP 1: Configure Firebase App Check with launch intent BEFORE UI, ViewModels, or Firebase calls
         configureAppCheck(this, intent)
 
+        captureOAuthCallbackIfPresent(intent)
+
         enableEdgeToEdge()
 
         setContent {
             var isDarkTheme by rememberSaveable { mutableStateOf(true) }
+            val callbackUri by pendingOAuthCallbackUri.collectAsStateWithLifecycle()
+
             DiffCraftTheme(darkTheme = isDarkTheme) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
                     AppContent(
+                        pendingOAuthCallbackUri = callbackUri,
+                        onOAuthCallbackConsumed = { pendingOAuthCallbackUri.value = null },
                         isDarkTheme = isDarkTheme,
                         onToggleTheme = { isDarkTheme = !isDarkTheme }
                     )
@@ -48,10 +62,25 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureOAuthCallbackIfPresent(intent)
+    }
+
+    private fun captureOAuthCallbackIfPresent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme == GitHubOAuthManager.REDIRECT_SCHEME && data.host == GitHubOAuthManager.REDIRECT_HOST) {
+            pendingOAuthCallbackUri.value = data
+        }
+    }
 }
 
 @Composable
 fun AppContent(
+    pendingOAuthCallbackUri: Uri?,
+    onOAuthCallbackConsumed: () -> Unit,
     isDarkTheme: Boolean,
     onToggleTheme: () -> Unit
 ) {
@@ -76,6 +105,8 @@ fun AppContent(
         key(user.uid) {
             MainShell(
                 currentUser = user,
+                pendingOAuthCallbackUri = pendingOAuthCallbackUri,
+                onOAuthCallbackConsumed = onOAuthCallbackConsumed,
                 isDarkTheme = isDarkTheme,
                 onToggleTheme = onToggleTheme,
                 onSignedOut = {

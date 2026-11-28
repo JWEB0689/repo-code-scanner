@@ -18,17 +18,23 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Speed
@@ -41,6 +47,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -67,6 +74,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.data.github.GitHubUserRepoSummary
 import com.example.data.model.CodeReviewRecord
 import com.example.data.model.GitHubPrSummaryItem
 import com.example.data.model.RefactorCategory
@@ -83,6 +91,7 @@ import com.example.ui.theme.Cyan400
 import com.example.ui.theme.Emerald400
 import com.example.ui.theme.Rose400
 import com.example.viewmodel.AnalyzerUiState
+import com.example.viewmodel.GitHubAuthUiState
 
 private enum class InputMode(val label: String) {
     GITHUB_PR("GitHub PR"),
@@ -101,7 +110,10 @@ private enum class ResultTab(val label: String) {
 @Composable
 fun AnalyzeScreen(
     state: AnalyzerUiState,
+    gitHubAuthState: GitHubAuthUiState,
     trackedRepos: List<TrackedRepo>,
+    onOpenGitHubOAuth: () -> Unit,
+    onRefreshMyGitHub: () -> Unit,
     onGitHubInputChange: (String) -> Unit,
     onInspectGitHub: (String) -> Unit,
     onSelectOpenPr: (GitHubPrSummaryItem) -> Unit,
@@ -151,6 +163,27 @@ fun AnalyzeScreen(
                         ) {
                             Text(mode.label, style = MaterialTheme.typography.labelLarge)
                         }
+                    }
+                }
+            }
+
+            // GitHub OAuth2 Connection Banner (in GitHub PR Mode)
+            if (inputMode == InputMode.GITHUB_PR) {
+                item {
+                    GitHubOAuthStatusCard(
+                        authState = gitHubAuthState,
+                        onOpenOAuth = onOpenGitHubOAuth,
+                        onRefresh = onRefreshMyGitHub
+                    )
+                }
+
+                // Connected User's Own Repositories Strip
+                if (gitHubAuthState.session != null && gitHubAuthState.myRepos.isNotEmpty()) {
+                    item {
+                        MyRepositoriesStrip(
+                            repos = gitHubAuthState.myRepos,
+                            onSelectRepo = { repo -> onInspectGitHub(repo.fullName) }
+                        )
                     }
                 }
             }
@@ -297,8 +330,20 @@ fun AnalyzeScreen(
                     }
                 }
 
-                items(state.openPrs, key = { "${it.owner}/${it.repo}#${it.number}" }) { pr ->
-                    OpenPrRowCard(pr = pr, onClick = { onSelectOpenPr(pr) })
+                items(state.openPrs, key = { "browsed_${it.owner}/${it.repo}#${it.number}" }) { pr ->
+                    OpenPrRowCard(pr = pr, showRepoBadge = false, onClick = { onSelectOpenPr(pr) })
+                }
+            } else if (inputMode == InputMode.GITHUB_PR && gitHubAuthState.session != null && gitHubAuthState.myOpenPrs.isNotEmpty() && state.activeReview == null) {
+                // Authenticated User's Open PRs Across All Their Repositories
+                item {
+                    Text(
+                        text = "Your Open Pull Requests (${gitHubAuthState.myOpenPrs.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+                items(gitHubAuthState.myOpenPrs, key = { "mypr_${it.owner}/${it.repo}#${it.number}" }) { pr ->
+                    OpenPrRowCard(pr = pr, showRepoBadge = true, onClick = { onSelectOpenPr(pr) })
                 }
             }
 
@@ -508,6 +553,156 @@ fun AnalyzeScreen(
     }
 }
 
+@Composable
+private fun GitHubOAuthStatusCard(
+    authState: GitHubAuthUiState,
+    onOpenOAuth: () -> Unit,
+    onRefresh: () -> Unit
+) {
+    val session = authState.session
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(
+            1.dp,
+            if (session != null) Emerald400.copy(alpha = 0.45f) else Cyan400.copy(alpha = 0.35f)
+        ),
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onOpenOAuth)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (session != null && session.avatarUrl.isNotBlank()) {
+                AsyncImage(
+                    model = session.avatarUrl,
+                    contentDescription = "Connected GitHub avatar",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Filled.AccountCircle,
+                    contentDescription = "GitHub OAuth2",
+                    tint = if (session != null) Emerald400 else Cyan400,
+                    modifier = Modifier.size(36.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = if (session != null) "@${session.login}" else "Connect GitHub (OAuth2)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (session != null) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            imageVector = Icons.Filled.CheckCircle,
+                            contentDescription = "Connected",
+                            tint = Emerald400,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = if (session != null) {
+                        "${authState.myRepos.size} repos • ${authState.myOpenPrs.size} open PRs"
+                    } else {
+                        "Sign in via OAuth2 to fetch PRs directly from your repos"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (session != null) {
+                IconButton(
+                    onClick = onRefresh,
+                    enabled = !authState.isLoadingMyRepos
+                ) {
+                    if (authState.isLoadingMyRepos) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = "Refresh my repositories",
+                            tint = Cyan400
+                        )
+                    }
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onOpenOAuth,
+                    modifier = Modifier
+                        .height(40.dp)
+                        .testTag("connect_github_oauth_banner_button")
+                ) {
+                    Text("Connect", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MyRepositoriesStrip(
+    repos: List<GitHubUserRepoSummary>,
+    onSelectRepo: (GitHubUserRepoSummary) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = "MY GITHUB REPOSITORIES (${repos.size})",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary
+        )
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            items(repos, key = { it.fullName }) { repo ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .clickable { onSelectRepo(repo) }
+                        .testTag("my_repo_chip_${repo.name}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (repo.privateRepo) Icons.Filled.Lock else Icons.Filled.Public,
+                            contentDescription = if (repo.privateRepo) "Private repo" else "Public repo",
+                            tint = if (repo.privateRepo) Amber400 else Cyan400,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = repo.name,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = repo.owner,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GitHubInputCard(
@@ -628,17 +823,11 @@ private fun CustomDiffInputCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Submit Code Diff for Refactoring & Scan",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-            }
+            Text(
+                text = "Submit Code Diff for Refactoring & Scan",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
             Spacer(modifier = Modifier.height(8.dp))
 
             AssistChip(
@@ -722,6 +911,7 @@ private fun CustomDiffInputCard(
 @Composable
 private fun OpenPrRowCard(
     pr: GitHubPrSummaryItem,
+    showRepoBadge: Boolean,
     onClick: () -> Unit
 ) {
     Card(
@@ -749,6 +939,14 @@ private fun OpenPrRowCard(
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (showRepoBadge) {
+                        Text(
+                            text = "${pr.owner}/${pr.repo}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Cyan400
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
                     Text(
                         text = "#${pr.number}",
                         style = MaterialTheme.typography.labelMedium,

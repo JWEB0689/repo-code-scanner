@@ -4,7 +4,6 @@ import com.example.data.model.GitHubPrPayload
 import com.example.data.model.GitHubPrSummaryItem
 import com.example.data.model.PrFileChange
 import com.squareup.moshi.Json
-import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import okhttp3.OkHttpClient
@@ -18,18 +17,16 @@ import retrofit2.http.Path
 import retrofit2.http.Query
 import java.util.concurrent.TimeUnit
 
-@JsonClass(generateAdapter = true)
 data class GitHubUserDto(
     @Json(name = "login") val login: String = "unknown",
+    @Json(name = "name") val name: String? = null,
     @Json(name = "avatar_url") val avatarUrl: String = ""
 )
 
-@JsonClass(generateAdapter = true)
 data class GitHubBranchRefDto(
     @Json(name = "ref") val ref: String = ""
 )
 
-@JsonClass(generateAdapter = true)
 data class GitHubPullRequestDto(
     @Json(name = "number") val number: Int = 0,
     @Json(name = "title") val title: String = "",
@@ -46,7 +43,6 @@ data class GitHubPullRequestDto(
     @Json(name = "base") val base: GitHubBranchRefDto? = null
 )
 
-@JsonClass(generateAdapter = true)
 data class GitHubPrFileDto(
     @Json(name = "filename") val filename: String = "",
     @Json(name = "status") val status: String = "modified",
@@ -55,16 +51,61 @@ data class GitHubPrFileDto(
     @Json(name = "patch") val patch: String? = null
 )
 
-@JsonClass(generateAdapter = true)
 data class GitHubRepoDto(
     @Json(name = "name") val name: String = "",
     @Json(name = "full_name") val fullName: String = "",
     @Json(name = "description") val description: String? = null,
     @Json(name = "default_branch") val defaultBranch: String = "main",
+    @Json(name = "private") val isPrivateRepo: Boolean = false,
+    @Json(name = "open_issues_count") val openIssuesCount: Int = 0,
     @Json(name = "owner") val owner: GitHubUserDto? = null
 )
 
+data class GitHubSearchIssuesResponseDto(
+    @Json(name = "items") val items: List<GitHubSearchIssueItemDto> = emptyList()
+)
+
+data class GitHubSearchIssueItemDto(
+    @Json(name = "number") val number: Int = 0,
+    @Json(name = "title") val title: String = "",
+    @Json(name = "state") val state: String = "open",
+    @Json(name = "draft") val draft: Boolean = false,
+    @Json(name = "updated_at") val updatedAt: String = "",
+    @Json(name = "repository_url") val repositoryUrl: String = "",
+    @Json(name = "user") val user: GitHubUserDto? = null
+)
+
+data class GitHubUserRepoSummary(
+    val owner: String,
+    val name: String,
+    val fullName: String,
+    val description: String,
+    val defaultBranch: String,
+    val privateRepo: Boolean
+)
+
 interface GitHubRestApi {
+    @GET("user")
+    suspend fun getAuthenticatedUser(
+        @Header("Authorization") authHeader: String
+    ): GitHubUserDto
+
+    @GET("user/repos")
+    suspend fun listAuthenticatedUserRepos(
+        @Query("sort") sort: String = "updated",
+        @Query("per_page") perPage: Int = 30,
+        @Query("affiliation") affiliation: String = "owner,collaborator,organization_member",
+        @Header("Authorization") authHeader: String
+    ): List<GitHubRepoDto>
+
+    @GET("search/issues")
+    suspend fun searchPullRequests(
+        @Query("q") query: String,
+        @Query("sort") sort: String = "updated",
+        @Query("per_page") perPage: Int = 20,
+        @Header("Authorization") authHeader: String
+    ): GitHubSearchIssuesResponseDto
+
     @GET("repos/{owner}/{repo}")
     suspend fun getRepository(
         @Path("owner") owner: String,
@@ -151,6 +192,7 @@ class GitHubRepository {
     private val api: GitHubRestApi by lazy {
         val logging = HttpLoggingInterceptor().apply {
             level = HttpLoggingInterceptor.Level.BASIC
+            redactHeader("Authorization")
         }
         val client = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
@@ -182,6 +224,55 @@ class GitHubRepository {
         val trimmed = token?.trim().orEmpty()
         return if (trimmed.isNotEmpty()) "Bearer $trimmed" else null
     }
+
+    suspend fun fetchAuthenticatedUser(accessToken: String): Result<GitHubUserDto> = runCatching {
+        api.getAuthenticatedUser("Bearer ${accessToken.trim()}")
+    }.recoverCatching { throw mapHttpError(it) }
+
+    suspend fun listAuthenticatedUserRepositories(accessToken: String): Result<List<GitHubUserRepoSummary>> =
+        runCatching {
+            api.listAuthenticatedUserRepos(authHeader = "Bearer ${accessToken.trim()}")
+                .mapNotNull { dto ->
+                    val ownerLogin = dto.owner?.login ?: dto.fullName.substringBefore("/", "")
+                    if (ownerLogin.isBlank() || dto.name.isBlank()) return@mapNotNull null
+                    GitHubUserRepoSummary(
+                        owner = ownerLogin,
+                        name = dto.name,
+                        fullName = dto.fullName.ifBlank { "$ownerLogin/${dto.name}" },
+                        description = dto.description.orEmpty(),
+                        defaultBranch = dto.defaultBranch.ifBlank { "main" },
+                        privateRepo = dto.isPrivateRepo
+                    )
+                }
+        }.recoverCatching { throw mapHttpError(it) }
+
+    suspend fun listAuthenticatedUserOpenPullRequests(
+        accessToken: String,
+        login: String
+    ): Result<List<GitHubPrSummaryItem>> = runCatching {
+        val safeLogin = login.trim().replace(Regex("[^A-Za-z0-9\\-]"), "")
+        require(safeLogin.isNotBlank()) { "Authenticated GitHub username is missing." }
+        val response = api.searchPullRequests(
+            query = "is:pr is:open involves:$safeLogin",
+            authHeader = "Bearer ${accessToken.trim()}"
+        )
+        response.items.mapNotNull { item ->
+            // repository_url format: https://api.github.com/repos/{owner}/{repo}
+            val segments = item.repositoryUrl.substringAfter("/repos/", "").split("/")
+            if (segments.size < 2) return@mapNotNull null
+            GitHubPrSummaryItem(
+                owner = segments[0],
+                repo = segments[1],
+                number = item.number,
+                title = item.title,
+                authorLogin = item.user?.login ?: safeLogin,
+                authorAvatarUrl = item.user?.avatarUrl.orEmpty(),
+                updatedAt = item.updatedAt,
+                state = item.state,
+                draft = item.draft
+            )
+        }
+    }.recoverCatching { throw mapHttpError(it) }
 
     suspend fun fetchRepositoryInfo(
         owner: String,
@@ -252,8 +343,8 @@ class GitHubRepository {
     private fun mapHttpError(t: Throwable): Exception {
         if (t is HttpException) {
             val message = when (t.code()) {
-                401 -> "GitHub token rejected (HTTP 401). Check your Personal Access Token."
-                403 -> "GitHub API rate limit reached or repo is private (HTTP 403). Add a GitHub token in Settings."
+                401 -> "GitHub OAuth session expired or invalid (HTTP 401). Please reconnect GitHub."
+                403 -> "GitHub API rate limit reached or repo is private (HTTP 403). Connect GitHub via OAuth2 to access your repositories."
                 404 -> "Repository or Pull Request not found (HTTP 404). Verify owner/repo and PR number."
                 else -> "GitHub API error (HTTP ${t.code()}): ${t.message()}"
             }

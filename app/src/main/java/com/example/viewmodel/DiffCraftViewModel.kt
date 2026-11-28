@@ -1,12 +1,18 @@
 package com.example.viewmodel
 
+import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ai.GeminiCodeReviewService
+import com.example.data.github.DeviceAuthorizationChallenge
+import com.example.data.github.GitHubOAuthManager
+import com.example.data.github.GitHubOAuthSession
 import com.example.data.github.GitHubRepository
 import com.example.data.github.GitHubTargetParser
+import com.example.data.github.GitHubUserRepoSummary
 import com.example.data.github.ParsedGitHubTarget
+import com.example.data.github.SecureTokenStore
 import com.example.data.model.ChatMessageRecord
 import com.example.data.model.CodeReviewRecord
 import com.example.data.model.GitHubPrPayload
@@ -20,6 +26,7 @@ import com.example.data.repository.FirestoreRepository
 import com.example.data.security.SecurityScannerEngine
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,6 +45,17 @@ sealed interface UiState<out T> {
     data class Success<T>(val data: T) : UiState<T>
     data class Error(val message: String) : UiState<Nothing>
 }
+
+data class GitHubAuthUiState(
+    val oauthConfigured: Boolean = false,
+    val session: GitHubOAuthSession? = null,
+    val isConnecting: Boolean = false,
+    val deviceChallenge: DeviceAuthorizationChallenge? = null,
+    val isLoadingMyRepos: Boolean = false,
+    val myRepos: List<GitHubUserRepoSummary> = emptyList(),
+    val myOpenPrs: List<GitHubPrSummaryItem> = emptyList(),
+    val authError: String? = null
+)
 
 data class AnalyzerUiState(
     val gitHubInput: String = "",
@@ -70,6 +88,8 @@ data class ChatUiState(
 class DiffCraftViewModel(
     private val firestoreRepository: FirestoreRepository,
     private val gitHubRepository: GitHubRepository,
+    private val gitHubOAuthManager: GitHubOAuthManager,
+    private val secureTokenStore: SecureTokenStore,
     private val geminiService: GeminiCodeReviewService,
     private val currentUserId: String
 ) : ViewModel() {
@@ -128,18 +148,191 @@ class DiffCraftViewModel(
                 initialValue = UiState.Loading
             )
 
+    private val _gitHubAuthState = MutableStateFlow(
+        GitHubAuthUiState(oauthConfigured = gitHubOAuthManager.isOAuthConfigured())
+    )
+    val gitHubAuthState: StateFlow<GitHubAuthUiState> = _gitHubAuthState.asStateFlow()
+
     private val _analyzerState = MutableStateFlow(AnalyzerUiState())
     val analyzerState: StateFlow<AnalyzerUiState> = _analyzerState.asStateFlow()
 
     private val _chatState = MutableStateFlow(ChatUiState())
     val chatState: StateFlow<ChatUiState> = _chatState.asStateFlow()
 
-    // Session-only GitHub token (kept strictly in memory, never written to Firestore)
-    private val _gitHubToken = MutableStateFlow("")
-    val gitHubToken: StateFlow<String> = _gitHubToken.asStateFlow()
+    private var devicePollingJob: Job? = null
 
-    fun updateGitHubToken(token: String) {
-        _gitHubToken.value = token.trim()
+    init {
+        restoreSavedGitHubSession()
+    }
+
+    private fun currentGitHubAccessToken(): String? =
+        _gitHubAuthState.value.session?.accessToken?.takeIf { it.isNotBlank() }
+
+    private fun restoreSavedGitHubSession() {
+        val restored = secureTokenStore.loadSession(currentUserId)
+        if (restored != null) {
+            _gitHubAuthState.update { it.copy(session = restored, authError = null) }
+            refreshAuthenticatedGitHubWorkspace()
+        }
+    }
+
+    fun buildBrowserOAuthUri(): Result<Uri> {
+        cancelDeviceFlow()
+        _gitHubAuthState.update { it.copy(authError = null) }
+        val result = gitHubOAuthManager.createBrowserAuthUri()
+        result.onFailure { e ->
+            _gitHubAuthState.update { it.copy(authError = e.localizedMessage) }
+        }
+        return result
+    }
+
+    fun handleGitHubOAuthCallback(callbackUri: Uri) {
+        _gitHubAuthState.update { it.copy(isConnecting = true, authError = null) }
+        viewModelScope.launch {
+            val tokenResult = gitHubOAuthManager.completeBrowserAuthCallback(callbackUri)
+            tokenResult.fold(
+                onSuccess = { (accessToken, scope) ->
+                    finalizeGitHubOAuthSession(accessToken, scope)
+                },
+                onFailure = { e ->
+                    _gitHubAuthState.update {
+                        it.copy(
+                            isConnecting = false,
+                            authError = e.localizedMessage ?: "GitHub OAuth callback failed."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun startGitHubDeviceFlow() {
+        cancelDeviceFlow()
+        _gitHubAuthState.update {
+            it.copy(isConnecting = true, deviceChallenge = null, authError = null)
+        }
+        devicePollingJob = viewModelScope.launch {
+            val challengeResult = gitHubOAuthManager.startDeviceAuthorization()
+            challengeResult.fold(
+                onSuccess = { challenge ->
+                    _gitHubAuthState.update {
+                        it.copy(isConnecting = true, deviceChallenge = challenge, authError = null)
+                    }
+                    val pollResult = gitHubOAuthManager.pollDeviceAuthorization(challenge)
+                    pollResult.fold(
+                        onSuccess = { (accessToken, scope) ->
+                            finalizeGitHubOAuthSession(accessToken, scope)
+                        },
+                        onFailure = { e ->
+                            _gitHubAuthState.update {
+                                it.copy(
+                                    isConnecting = false,
+                                    deviceChallenge = null,
+                                    authError = e.localizedMessage ?: "GitHub authorization did not complete."
+                                )
+                            }
+                        }
+                    )
+                },
+                onFailure = { e ->
+                    _gitHubAuthState.update {
+                        it.copy(
+                            isConnecting = false,
+                            deviceChallenge = null,
+                            authError = e.localizedMessage ?: "Failed to start GitHub Device Flow."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun cancelDeviceFlow() {
+        devicePollingJob?.cancel()
+        devicePollingJob = null
+        _gitHubAuthState.update { it.copy(isConnecting = false, deviceChallenge = null) }
+    }
+
+    private suspend fun finalizeGitHubOAuthSession(accessToken: String, scope: String) {
+        val userResult = gitHubRepository.fetchAuthenticatedUser(accessToken)
+        userResult.fold(
+            onSuccess = { user ->
+                val session = GitHubOAuthSession(
+                    accessToken = accessToken,
+                    login = user.login,
+                    displayName = user.name?.takeIf { it.isNotBlank() } ?: user.login,
+                    avatarUrl = user.avatarUrl,
+                    scope = scope
+                )
+                secureTokenStore.saveSession(currentUserId, session)
+                _gitHubAuthState.update {
+                    it.copy(
+                        session = session,
+                        isConnecting = false,
+                        deviceChallenge = null,
+                        authError = null
+                    )
+                }
+                _analyzerState.update {
+                    it.copy(statusBanner = "Connected to GitHub as @${session.login} via OAuth2.")
+                }
+                refreshAuthenticatedGitHubWorkspace()
+            },
+            onFailure = { e ->
+                _gitHubAuthState.update {
+                    it.copy(
+                        isConnecting = false,
+                        deviceChallenge = null,
+                        authError = e.localizedMessage ?: "Failed to fetch GitHub profile."
+                    )
+                }
+            }
+        )
+    }
+
+    fun refreshAuthenticatedGitHubWorkspace() {
+        val session = _gitHubAuthState.value.session ?: return
+        _gitHubAuthState.update { it.copy(isLoadingMyRepos = true, authError = null) }
+        viewModelScope.launch {
+            val reposDeferred = async {
+                gitHubRepository.listAuthenticatedUserRepositories(session.accessToken)
+            }
+            val prsDeferred = async {
+                gitHubRepository.listAuthenticatedUserOpenPullRequests(session.accessToken, session.login)
+            }
+            val reposResult = reposDeferred.await()
+            val prsResult = prsDeferred.await()
+
+            val repos = reposResult.getOrElse { emptyList() }
+            val prs = prsResult.getOrElse { emptyList() }
+            val err = reposResult.exceptionOrNull() ?: prsResult.exceptionOrNull()
+
+            _gitHubAuthState.update {
+                it.copy(
+                    isLoadingMyRepos = false,
+                    myRepos = repos,
+                    myOpenPrs = prs,
+                    authError = err?.localizedMessage
+                )
+            }
+        }
+    }
+
+    fun disconnectGitHub() {
+        cancelDeviceFlow()
+        gitHubOAuthManager.clearPendingAuth()
+        secureTokenStore.clearSession(currentUserId)
+        _gitHubAuthState.update {
+            it.copy(
+                session = null,
+                isConnecting = false,
+                deviceChallenge = null,
+                myRepos = emptyList(),
+                myOpenPrs = emptyList(),
+                authError = null
+            )
+        }
+        _analyzerState.update { it.copy(statusBanner = "Disconnected GitHub OAuth2 account.") }
     }
 
     fun updateGitHubInput(value: String) {
@@ -152,10 +345,6 @@ class DiffCraftViewModel(
 
     fun updateCustomDiffText(value: String) {
         _analyzerState.update { it.copy(customDiffText = value, errorMessage = null) }
-    }
-
-    fun dismissBanner() {
-        _analyzerState.update { it.copy(statusBanner = null, errorMessage = null) }
     }
 
     fun inspectGitHubTarget(rawInput: String = _analyzerState.value.gitHubInput) {
@@ -174,12 +363,13 @@ class DiffCraftViewModel(
                 gitHubInput = rawInput,
                 isFetchingGitHub = true,
                 errorMessage = null,
-                statusBanner = null
+                statusBanner = null,
+                activeReview = null
             )
         }
 
         viewModelScope.launch {
-            val token = _gitHubToken.value.ifBlank { null }
+            val token = currentGitHubAccessToken()
             when (parsed) {
                 is ParsedGitHubTarget.Repository -> {
                     val repoDeferred = async {
@@ -237,8 +427,7 @@ class DiffCraftViewModel(
             )
         }
         viewModelScope.launch {
-            val token = _gitHubToken.value.ifBlank { null }
-            fetchAndLoadPr(item.owner, item.repo, item.number, token)
+            fetchAndLoadPr(item.owner, item.repo, item.number, currentGitHubAccessToken())
         }
     }
 
@@ -393,7 +582,6 @@ class DiffCraftViewModel(
     ) {
         _analyzerState.update { it.copy(isAnalyzingAi = true, errorMessage = null) }
         try {
-            // Fire fast TL;DR in parallel with Deep High-Thinking analysis
             val tldrJob = viewModelScope.launch {
                 val tldr = geminiService.generateQuickTldr(title, diffText)
                 if (!tldr.isNullOrBlank()) {
@@ -603,7 +791,6 @@ class DiffCraftViewModel(
         _chatState.update { it.copy(isStreaming = true, streamingReply = "", errorMessage = null) }
 
         viewModelScope.launch {
-            // Persist user turn to Firestore first
             firestoreRepository.saveChatMessage(
                 role = "user",
                 text = message,

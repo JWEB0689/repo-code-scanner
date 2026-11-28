@@ -1,5 +1,7 @@
 package com.example.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -7,26 +9,22 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.outlined.Chat
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -35,15 +33,14 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,7 +52,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
@@ -66,8 +62,11 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.R
 import com.example.auth.signOut
 import com.example.data.ai.GeminiCodeReviewService
+import com.example.data.github.GitHubOAuthManager
 import com.example.data.github.GitHubRepository
+import com.example.data.github.SecureTokenStore
 import com.example.data.repository.FirestoreRepository
+import com.example.ui.components.GitHubOAuthDialog
 import com.example.ui.screens.AnalyzeScreen
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.HistoryScreen
@@ -93,6 +92,8 @@ private enum class MainTab(
 @Composable
 fun MainShell(
     currentUser: FirebaseUser,
+    pendingOAuthCallbackUri: Uri?,
+    onOAuthCallbackConsumed: () -> Unit,
     isDarkTheme: Boolean,
     onToggleTheme: () -> Unit,
     onSignedOut: () -> Unit
@@ -110,6 +111,8 @@ fun MainShell(
                 DiffCraftViewModel(
                     firestoreRepository = FirestoreRepository(db),
                     gitHubRepository = GitHubRepository(),
+                    gitHubOAuthManager = GitHubOAuthManager(),
+                    secureTokenStore = SecureTokenStore(app),
                     geminiService = GeminiCodeReviewService(),
                     currentUserId = uid
                 )
@@ -118,37 +121,56 @@ fun MainShell(
     )
 
     val analyzerState by viewModel.analyzerState.collectAsStateWithLifecycle()
+    val gitHubAuthState by viewModel.gitHubAuthState.collectAsStateWithLifecycle()
     val chatState by viewModel.chatState.collectAsStateWithLifecycle()
     val reviewsState by viewModel.reviewsState.collectAsStateWithLifecycle()
     val trackedReposState by viewModel.trackedReposState.collectAsStateWithLifecycle()
     val chatMessagesState by viewModel.chatMessagesState.collectAsStateWithLifecycle()
-    val gitHubToken by viewModel.gitHubToken.collectAsStateWithLifecycle()
 
     val reviews = (reviewsState as? UiState.Success)?.data.orEmpty()
     val trackedRepos = (trackedReposState as? UiState.Success)?.data.orEmpty()
     val chatMessages = (chatMessagesState as? UiState.Success)?.data.orEmpty()
 
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
-    var showTokenDialog by remember { mutableStateOf(false) }
+    var showGitHubOAuthDialog by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
     val snackbarHostState = remember { SnackbarHostState() }
 
-    if (showTokenDialog) {
-        GitHubTokenDialog(
-            currentToken = gitHubToken,
-            onDismiss = { showTokenDialog = false },
-            onSave = { token ->
-                viewModel.updateGitHubToken(token)
-                showTokenDialog = false
-                scope.launch {
-                    snackbarHostState.showSnackbar(
-                        if (token.isBlank()) "GitHub token cleared (using public API)"
-                        else "Session GitHub token saved in memory"
-                    )
+    // Forward deep-link GitHub OAuth2 callback URI (diffcraft://oauth/github) to ViewModel
+    LaunchedEffect(pendingOAuthCallbackUri) {
+        if (pendingOAuthCallbackUri != null) {
+            viewModel.handleGitHubOAuthCallback(pendingOAuthCallbackUri)
+            onOAuthCallbackConsumed()
+        }
+    }
+
+    if (showGitHubOAuthDialog) {
+        GitHubOAuthDialog(
+            authState = gitHubAuthState,
+            onStartBrowserOAuth = {
+                viewModel.buildBrowserOAuthUri().onSuccess { authUri ->
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, authUri))
+                    }.onFailure { e ->
+                        scope.launch {
+                            snackbarHostState.showSnackbar("Unable to open browser: ${e.localizedMessage}")
+                        }
+                    }
                 }
+            },
+            onStartDeviceFlow = viewModel::startGitHubDeviceFlow,
+            onCancelDeviceFlow = viewModel::cancelDeviceFlow,
+            onRefreshRepos = viewModel::refreshAuthenticatedGitHubWorkspace,
+            onDisconnect = {
+                viewModel.disconnectGitHub()
+                scope.launch { snackbarHostState.showSnackbar("GitHub account disconnected") }
+            },
+            onDismiss = { showGitHubOAuthDialog = false },
+            onCopiedNotice = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
             }
         )
     }
@@ -169,7 +191,10 @@ fun MainShell(
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Text(
-                                text = currentUser.email ?: currentUser.displayName ?: "Authenticated Workspace",
+                                text = gitHubAuthState.session?.let { "GitHub @${it.login}" }
+                                    ?: currentUser.email
+                                    ?: currentUser.displayName
+                                    ?: "Authenticated Workspace",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -177,13 +202,13 @@ fun MainShell(
                     },
                     actions = {
                         IconButton(
-                            onClick = { showTokenDialog = true },
-                            modifier = Modifier.testTag("github_token_settings_button")
+                            onClick = { showGitHubOAuthDialog = true },
+                            modifier = Modifier.testTag("github_oauth_settings_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.Key,
-                                contentDescription = "Configure GitHub Personal Access Token",
-                                tint = if (gitHubToken.isNotBlank()) MaterialTheme.colorScheme.primary
+                                imageVector = Icons.Filled.AccountCircle,
+                                contentDescription = "GitHub OAuth2 account",
+                                tint = if (gitHubAuthState.session != null) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -198,6 +223,7 @@ fun MainShell(
                         }
                         IconButton(
                             onClick = {
+                                viewModel.disconnectGitHub()
                                 signOut(
                                     credentialManager = credentialManager,
                                     scope = scope,
@@ -269,7 +295,10 @@ fun MainShell(
                     when (MainTab.entries[selectedTabIndex]) {
                         MainTab.ANALYZE -> AnalyzeScreen(
                             state = analyzerState,
+                            gitHubAuthState = gitHubAuthState,
                             trackedRepos = trackedRepos,
+                            onOpenGitHubOAuth = { showGitHubOAuthDialog = true },
+                            onRefreshMyGitHub = viewModel::refreshAuthenticatedGitHubWorkspace,
                             onGitHubInputChange = viewModel::updateGitHubInput,
                             onInspectGitHub = viewModel::inspectGitHubTarget,
                             onSelectOpenPr = viewModel::selectOpenPr,
@@ -325,45 +354,4 @@ fun MainShell(
             }
         }
     }
-}
-
-@Composable
-private fun GitHubTokenDialog(
-    currentToken: String,
-    onDismiss: () -> Unit,
-    onSave: (String) -> Unit
-) {
-    var draft by remember(currentToken) { mutableStateOf(currentToken) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("GitHub Personal Access Token") },
-        text = {
-            Column {
-                Text(
-                    text = "Optional: Provide a read-only GitHub token to raise API rate limits (5,000 req/hr) or inspect private repositories. Kept strictly in memory for this session.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    label = { Text("GitHub PAT (optional)") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onSave(draft) }) {
-                Text("Save")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        }
-    )
 }
