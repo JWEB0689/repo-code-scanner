@@ -1,0 +1,231 @@
+{
+  "entities": {
+    "CodeReviewRecord": {
+      "title": "Code Review Record",
+      "description": "Persisted GitHub pull request or code diff review with AI summary, refactoring suggestions, performance optimizations, and security scan findings.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the owner."
+        },
+        "repoFullName": {
+          "type": "string",
+          "description": "Repository full name (owner/repo) or Custom Diff label."
+        },
+        "prNumber": {
+          "type": "integer",
+          "description": "GitHub pull request number, or 0 for pasted diffs."
+        },
+        "title": {
+          "type": "string",
+          "description": "Pull request or diff title."
+        },
+        "sourceUrl": {
+          "type": "string",
+          "description": "Optional GitHub pull request URL."
+        },
+        "summary": {
+          "type": "string",
+          "description": "AI-generated executive diff summary."
+        },
+        "qualityScore": {
+          "type": "integer",
+          "description": "Code quality score from 0 to 100."
+        },
+        "securityScore": {
+          "type": "integer",
+          "description": "Security posture score from 0 to 100."
+        },
+        "riskLevel": {
+          "type": "string",
+          "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"],
+          "description": "Overall risk classification of the diff."
+        },
+        "additions": {
+          "type": "integer",
+          "description": "Total added lines."
+        },
+        "deletions": {
+          "type": "integer",
+          "description": "Total deleted lines."
+        },
+        "filesChanged": {
+          "type": "integer",
+          "description": "Number of modified files."
+        },
+        "diffSnippet": {
+          "type": "string",
+          "description": "Truncated diff excerpt stored for reference."
+        },
+        "securityCount": {
+          "type": "integer",
+          "description": "Count of detected security issues."
+        },
+        "refactorCount": {
+          "type": "integer",
+          "description": "Count of AI refactoring suggestions."
+        },
+        "perfCount": {
+          "type": "integer",
+          "description": "Count of performance optimization suggestions."
+        },
+        "bookmarked": {
+          "type": "boolean",
+          "description": "Whether the user bookmarked this review."
+        },
+        "notes": {
+          "type": "string",
+          "description": "User-authored review notes."
+        },
+        "findings": {
+          "type": "array",
+          "description": "Bounded list of security findings (max 30)."
+        },
+        "refactors": {
+          "type": "array",
+          "description": "Bounded list of refactoring suggestions (max 30)."
+        },
+        "performanceTips": {
+          "type": "array",
+          "description": "Bounded list of performance optimization tips (max 20)."
+        },
+        "groundingSummary": {
+          "type": "string",
+          "description": "Optional Google Search grounded advisory summary."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when review was saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when review was last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "repoFullName",
+        "prNumber",
+        "title",
+        "summary",
+        "qualityScore",
+        "securityScore",
+        "riskLevel",
+        "additions",
+        "deletions",
+        "filesChanged",
+        "securityCount",
+        "refactorCount",
+        "perfCount",
+        "bookmarked",
+        "findings",
+        "refactors",
+        "performanceTips",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrackedRepo": {
+      "title": "Tracked Repository",
+      "description": "A GitHub repository bookmarked by the user for quick pull request browsing.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the owner."
+        },
+        "owner": {
+          "type": "string",
+          "description": "GitHub repository owner login."
+        },
+        "name": {
+          "type": "string",
+          "description": "GitHub repository name."
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Full owner/repo identifier."
+        },
+        "defaultBranch": {
+          "type": "string",
+          "description": "Default git branch name."
+        },
+        "description": {
+          "type": "string",
+          "description": "Short repository description."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when tracked."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when updated."
+        }
+      },
+      "required": [
+        "userId",
+        "owner",
+        "name",
+        "fullName",
+        "defaultBranch",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChatMessageRecord": {
+      "title": "Chat Message Record",
+      "description": "A persisted turn in the multi-turn Gemini code review assistant chat.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the owner."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "model"],
+          "description": "Speaker role in the conversation."
+        },
+        "text": {
+          "type": "string",
+          "description": "Message text content."
+        },
+        "contextTitle": {
+          "type": "string",
+          "description": "Optional active PR or diff context title."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when message was created."
+        }
+      },
+      "required": [
+        "userId",
+        "role",
+        "text",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/CodeReviewRecord" },
+      "description": "User-scoped saved PR and code diff analyses."
+    },
+    "/users/{userId}/tracked_repos/{repoId}": {
+      "schema": { "$ref": "#/entities/TrackedRepo" },
+      "description": "User-scoped tracked GitHub repositories."
+    },
+    "/users/{userId}/chat_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessageRecord" },
+      "description": "User-scoped multi-turn code review assistant messages."
+    }
+  }
+}

@@ -1,0 +1,170 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // Entity Validation Helpers (Anti-Update-Gap)
+    function isValidCodeReviewRecord(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+        data.repoFullName is string && data.repoFullName.size() >= 1 && data.repoFullName.size() <= 150 &&
+        data.prNumber is int && data.prNumber >= 0 && data.prNumber <= 9999999 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        (!('sourceUrl' in data) || (data.sourceUrl is string && data.sourceUrl.size() <= 500)) &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 4000 &&
+        data.qualityScore is int && data.qualityScore >= 0 && data.qualityScore <= 100 &&
+        data.securityScore is int && data.securityScore >= 0 && data.securityScore <= 100 &&
+        data.riskLevel is string && data.riskLevel in ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'] &&
+        data.additions is int && data.additions >= 0 && data.additions <= 10000000 &&
+        data.deletions is int && data.deletions >= 0 && data.deletions <= 10000000 &&
+        data.filesChanged is int && data.filesChanged >= 0 && data.filesChanged <= 100000 &&
+        (!('diffSnippet' in data) || (data.diffSnippet is string && data.diffSnippet.size() <= 12000)) &&
+        data.securityCount is int && data.securityCount >= 0 && data.securityCount <= 1000 &&
+        data.refactorCount is int && data.refactorCount >= 0 && data.refactorCount <= 1000 &&
+        data.perfCount is int && data.perfCount >= 0 && data.perfCount <= 1000 &&
+        data.bookmarked is bool &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000)) &&
+        data.findings is list && data.findings.size() <= 30 &&
+        (data.findings.size() == 0 || data.findings[0] is map) &&
+        data.refactors is list && data.refactors.size() <= 30 &&
+        (data.refactors.size() == 0 || data.refactors[0] is map) &&
+        data.performanceTips is list && data.performanceTips.size() <= 20 &&
+        (data.performanceTips.size() == 0 || data.performanceTips[0] is string) &&
+        (!('groundingSummary' in data) || (data.groundingSummary is string && data.groundingSummary.size() <= 4000)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidTrackedRepo(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+        data.owner is string && data.owner.size() >= 1 && data.owner.size() <= 100 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.fullName is string && data.fullName.size() >= 3 && data.fullName.size() <= 205 &&
+        data.defaultBranch is string && data.defaultBranch.size() >= 1 && data.defaultBranch.size() <= 100 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 400)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidChatMessageRecord(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+        data.role is string && data.role in ['user', 'model'] &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 12000 &&
+        (!('contextTitle' in data) || (data.contextTitle is string && data.contextTitle.size() <= 200)) &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    // Collection: /users/{userId}/reviews/{reviewId}
+    match /users/{userId}/reviews/{reviewId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(reviewId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(reviewId) &&
+        incoming().keys().hasAll([
+          'userId', 'repoFullName', 'prNumber', 'title', 'summary',
+          'qualityScore', 'securityScore', 'riskLevel', 'additions',
+          'deletions', 'filesChanged', 'securityCount', 'refactorCount',
+          'perfCount', 'bookmarked', 'findings', 'refactors',
+          'performanceTips', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId', 'repoFullName', 'prNumber', 'title', 'sourceUrl', 'summary',
+          'qualityScore', 'securityScore', 'riskLevel', 'additions',
+          'deletions', 'filesChanged', 'diffSnippet', 'securityCount', 'refactorCount',
+          'perfCount', 'bookmarked', 'notes', 'findings', 'refactors',
+          'performanceTips', 'groundingSummary', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidCodeReviewRecord(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+        isValidId(reviewId) &&
+        isValidCodeReviewRecord(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          // Action: Toggle bookmark
+          incoming().diff(existing()).affectedKeys().hasOnly(['bookmarked', 'updatedAt']) ||
+          // Action: Edit review notes
+          incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt']) ||
+          // Action: Attach Search-grounded advisory
+          incoming().diff(existing()).affectedKeys().hasOnly(['groundingSummary', 'updatedAt'])
+        );
+
+      allow delete: if isOwner(userId) && isValidId(reviewId);
+    }
+
+    // Collection: /users/{userId}/tracked_repos/{repoId}
+    match /users/{userId}/tracked_repos/{repoId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(repoId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(repoId) &&
+        incoming().keys().hasAll([
+          'userId', 'owner', 'name', 'fullName', 'defaultBranch', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId', 'owner', 'name', 'fullName', 'defaultBranch', 'description', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidTrackedRepo(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+        isValidId(repoId) &&
+        isValidTrackedRepo(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          // Action: Update repo metadata
+          incoming().diff(existing()).affectedKeys().hasOnly(['defaultBranch', 'description', 'updatedAt'])
+        );
+
+      allow delete: if isOwner(userId) && isValidId(repoId);
+    }
+
+    // Collection: /users/{userId}/chat_messages/{messageId}
+    match /users/{userId}/chat_messages/{messageId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(messageId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(messageId) &&
+        incoming().keys().hasAll(['userId', 'role', 'text', 'createdAt']) &&
+        incoming().keys().hasOnly(['userId', 'role', 'text', 'contextTitle', 'createdAt']) &&
+        isValidChatMessageRecord(incoming(), userId);
+
+      // Chat messages are immutable once written; users can delete to clear history
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(messageId);
+    }
+  }
+}

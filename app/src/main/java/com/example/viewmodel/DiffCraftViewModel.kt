@@ -1,0 +1,755 @@
+package com.example.viewmodel
+
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.ai.GeminiCodeReviewService
+import com.example.data.github.GitHubRepository
+import com.example.data.github.GitHubTargetParser
+import com.example.data.github.ParsedGitHubTarget
+import com.example.data.model.ChatMessageRecord
+import com.example.data.model.CodeReviewRecord
+import com.example.data.model.GitHubPrPayload
+import com.example.data.model.GitHubPrSummaryItem
+import com.example.data.model.GroundingAdvisory
+import com.example.data.model.RiskLevel
+import com.example.data.model.SecurityFinding
+import com.example.data.model.SecuritySeverity
+import com.example.data.model.TrackedRepo
+import com.example.data.repository.FirestoreRepository
+import com.example.data.security.SecurityScannerEngine
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+
+sealed interface UiState<out T> {
+    data object Loading : UiState<Nothing>
+    data class Success<T>(val data: T) : UiState<T>
+    data class Error(val message: String) : UiState<Nothing>
+}
+
+data class AnalyzerUiState(
+    val gitHubInput: String = "",
+    val customDiffTitle: String = "",
+    val customDiffText: String = "",
+    val isFetchingGitHub: Boolean = false,
+    val isAnalyzingAi: Boolean = false,
+    val isVerifyingSearch: Boolean = false,
+    val browsedRepoFullName: String? = null,
+    val browsedRepoBranch: String = "main",
+    val browsedRepoDescription: String = "",
+    val openPrs: List<GitHubPrSummaryItem> = emptyList(),
+    val activePrPayload: GitHubPrPayload? = null,
+    val activeRawDiff: String = "",
+    val quickTldr: String? = null,
+    val staticFindings: List<SecurityFinding> = emptyList(),
+    val activeReview: CodeReviewRecord? = null,
+    val savedReviewId: String? = null,
+    val groundingAdvisory: GroundingAdvisory? = null,
+    val errorMessage: String? = null,
+    val statusBanner: String? = null
+)
+
+data class ChatUiState(
+    val isStreaming: Boolean = false,
+    val streamingReply: String = "",
+    val errorMessage: String? = null
+)
+
+class DiffCraftViewModel(
+    private val firestoreRepository: FirestoreRepository,
+    private val gitHubRepository: GitHubRepository,
+    private val geminiService: GeminiCodeReviewService,
+    private val currentUserId: String
+) : ViewModel() {
+
+    val reviewsState: StateFlow<UiState<List<CodeReviewRecord>>> =
+        firestoreRepository.observeReviews(currentUserId)
+            .map<List<CodeReviewRecord>, UiState<List<CodeReviewRecord>>> { UiState.Success(it) }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val rootError = firestoreError ?: error
+                Log.w(TAG, "Error observing reviews", rootError)
+                emit(UiState.Error(rootError.message ?: "Failed to load review history."))
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                initialValue = UiState.Loading
+            )
+
+    val trackedReposState: StateFlow<UiState<List<TrackedRepo>>> =
+        firestoreRepository.observeTrackedRepos(currentUserId)
+            .map<List<TrackedRepo>, UiState<List<TrackedRepo>>> { UiState.Success(it) }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val rootError = firestoreError ?: error
+                Log.w(TAG, "Error observing tracked repos", rootError)
+                emit(UiState.Error(rootError.message ?: "Failed to load tracked repos."))
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                initialValue = UiState.Loading
+            )
+
+    val chatMessagesState: StateFlow<UiState<List<ChatMessageRecord>>> =
+        firestoreRepository.observeChatMessages(currentUserId)
+            .map<List<ChatMessageRecord>, UiState<List<ChatMessageRecord>>> { UiState.Success(it) }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val rootError = firestoreError ?: error
+                Log.w(TAG, "Error observing chat messages", rootError)
+                emit(UiState.Error(rootError.message ?: "Failed to load chat history."))
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                initialValue = UiState.Loading
+            )
+
+    private val _analyzerState = MutableStateFlow(AnalyzerUiState())
+    val analyzerState: StateFlow<AnalyzerUiState> = _analyzerState.asStateFlow()
+
+    private val _chatState = MutableStateFlow(ChatUiState())
+    val chatState: StateFlow<ChatUiState> = _chatState.asStateFlow()
+
+    // Session-only GitHub token (kept strictly in memory, never written to Firestore)
+    private val _gitHubToken = MutableStateFlow("")
+    val gitHubToken: StateFlow<String> = _gitHubToken.asStateFlow()
+
+    fun updateGitHubToken(token: String) {
+        _gitHubToken.value = token.trim()
+    }
+
+    fun updateGitHubInput(value: String) {
+        _analyzerState.update { it.copy(gitHubInput = value, errorMessage = null) }
+    }
+
+    fun updateCustomDiffTitle(value: String) {
+        _analyzerState.update { it.copy(customDiffTitle = value, errorMessage = null) }
+    }
+
+    fun updateCustomDiffText(value: String) {
+        _analyzerState.update { it.copy(customDiffText = value, errorMessage = null) }
+    }
+
+    fun dismissBanner() {
+        _analyzerState.update { it.copy(statusBanner = null, errorMessage = null) }
+    }
+
+    fun inspectGitHubTarget(rawInput: String = _analyzerState.value.gitHubInput) {
+        val parsed = GitHubTargetParser.parse(rawInput)
+        if (parsed == null) {
+            _analyzerState.update {
+                it.copy(
+                    errorMessage = "Enter a valid GitHub PR URL (github.com/owner/repo/pull/123), shorthand (owner/repo#123), or repository (owner/repo)."
+                )
+            }
+            return
+        }
+
+        _analyzerState.update {
+            it.copy(
+                gitHubInput = rawInput,
+                isFetchingGitHub = true,
+                errorMessage = null,
+                statusBanner = null
+            )
+        }
+
+        viewModelScope.launch {
+            val token = _gitHubToken.value.ifBlank { null }
+            when (parsed) {
+                is ParsedGitHubTarget.Repository -> {
+                    val repoDeferred = async {
+                        gitHubRepository.fetchRepositoryInfo(parsed.owner, parsed.repo, token)
+                    }
+                    val prsDeferred = async {
+                        gitHubRepository.listOpenPullRequests(parsed.owner, parsed.repo, token)
+                    }
+                    val repoResult = repoDeferred.await()
+                    val prsResult = prsDeferred.await()
+
+                    prsResult.fold(
+                        onSuccess = { prs ->
+                            val repoDto = repoResult.getOrNull()
+                            _analyzerState.update {
+                                it.copy(
+                                    isFetchingGitHub = false,
+                                    browsedRepoFullName = "${parsed.owner}/${parsed.repo}",
+                                    browsedRepoBranch = repoDto?.defaultBranch ?: "main",
+                                    browsedRepoDescription = repoDto?.description.orEmpty(),
+                                    openPrs = prs,
+                                    statusBanner = if (prs.isEmpty()) {
+                                        "No open pull requests found in ${parsed.owner}/${parsed.repo}."
+                                    } else {
+                                        "Loaded ${prs.size} open PRs from ${parsed.owner}/${parsed.repo}. Select one to analyze."
+                                    }
+                                )
+                            }
+                        },
+                        onFailure = { e ->
+                            _analyzerState.update {
+                                it.copy(
+                                    isFetchingGitHub = false,
+                                    errorMessage = e.localizedMessage ?: "Failed to fetch pull requests."
+                                )
+                            }
+                        }
+                    )
+                }
+
+                is ParsedGitHubTarget.PullRequest -> {
+                    fetchAndLoadPr(parsed.owner, parsed.repo, parsed.number, token)
+                }
+            }
+        }
+    }
+
+    fun selectOpenPr(item: GitHubPrSummaryItem) {
+        _analyzerState.update {
+            it.copy(
+                gitHubInput = "${item.owner}/${item.repo}#${item.number}",
+                isFetchingGitHub = true,
+                errorMessage = null,
+                statusBanner = null
+            )
+        }
+        viewModelScope.launch {
+            val token = _gitHubToken.value.ifBlank { null }
+            fetchAndLoadPr(item.owner, item.repo, item.number, token)
+        }
+    }
+
+    private suspend fun fetchAndLoadPr(owner: String, repo: String, prNumber: Int, token: String?) {
+        val result = gitHubRepository.fetchPullRequestWithFiles(owner, repo, prNumber, token)
+        result.fold(
+            onSuccess = { payload ->
+                val diff = payload.buildCombinedDiff()
+                val staticFindings = SecurityScannerEngine.scanDiff(diff, "${payload.repo}_pr_${payload.number}.diff")
+                _analyzerState.update {
+                    it.copy(
+                        isFetchingGitHub = false,
+                        browsedRepoFullName = payload.fullRepoName,
+                        activePrPayload = payload,
+                        activeRawDiff = diff,
+                        staticFindings = staticFindings,
+                        activeReview = null,
+                        savedReviewId = null,
+                        quickTldr = null,
+                        groundingAdvisory = null,
+                        statusBanner = "PR #${payload.number} fetched (${payload.files.size} files). Static scanner found ${staticFindings.size} pattern(s). Running Gemini review..."
+                    )
+                }
+                runAiAnalysisInternal(
+                    repoFullName = payload.fullRepoName,
+                    prNumber = payload.number.toLong(),
+                    title = payload.title,
+                    description = payload.body,
+                    sourceUrl = payload.htmlUrl,
+                    diffText = diff,
+                    additions = payload.additions.toLong(),
+                    deletions = payload.deletions.toLong(),
+                    filesChanged = payload.changedFiles.toLong(),
+                    staticFindings = staticFindings
+                )
+            },
+            onFailure = { e ->
+                _analyzerState.update {
+                    it.copy(
+                        isFetchingGitHub = false,
+                        errorMessage = e.localizedMessage ?: "Failed to load Pull Request #$prNumber."
+                    )
+                }
+            }
+        )
+    }
+
+    fun analyzeCustomDiff() {
+        val state = _analyzerState.value
+        val diffText = state.customDiffText.trim()
+        if (diffText.length < 10) {
+            _analyzerState.update {
+                it.copy(errorMessage = "Paste a code diff or Kotlin/Java snippet (at least 10 characters) to analyze.")
+            }
+            return
+        }
+        val title = state.customDiffTitle.trim().ifBlank { "Custom Code Diff Review" }
+        val addedLines = diffText.lines().count { it.startsWith("+") && !it.startsWith("+++") }
+            .let { if (it == 0) diffText.lines().size else it }
+        val deletedLines = diffText.lines().count { it.startsWith("-") && !it.startsWith("---") }
+        val staticFindings = SecurityScannerEngine.scanDiff(diffText, "SubmittedDiff.kt")
+
+        _analyzerState.update {
+            it.copy(
+                activePrPayload = null,
+                activeRawDiff = diffText,
+                staticFindings = staticFindings,
+                activeReview = null,
+                savedReviewId = null,
+                quickTldr = null,
+                groundingAdvisory = null,
+                errorMessage = null,
+                statusBanner = "Static scanner found ${staticFindings.size} pattern(s). Deep Thinking Refactoring Engine running..."
+            )
+        }
+
+        viewModelScope.launch {
+            runAiAnalysisInternal(
+                repoFullName = "Custom Diff",
+                prNumber = 0L,
+                title = title,
+                description = "Submitted directly in DiffCraft analyzer",
+                sourceUrl = "",
+                diffText = diffText,
+                additions = addedLines.toLong(),
+                deletions = deletedLines.toLong(),
+                filesChanged = 1L,
+                staticFindings = staticFindings
+            )
+        }
+    }
+
+    fun runStaticScanOnlyOnCustomDiff() {
+        val diffText = _analyzerState.value.customDiffText.trim()
+        if (diffText.isBlank()) {
+            _analyzerState.update { it.copy(errorMessage = "Paste code or a git diff first to run the security scanner.") }
+            return
+        }
+        val findings = SecurityScannerEngine.scanDiff(diffText, "SubmittedDiff.kt")
+        val secScore = SecurityScannerEngine.calculateSecurityScore(findings)
+        val risk = when {
+            findings.any { it.severityEnum() == SecuritySeverity.CRITICAL } -> RiskLevel.CRITICAL
+            findings.any { it.severityEnum() == SecuritySeverity.HIGH } -> RiskLevel.HIGH
+            findings.any { it.severityEnum() == SecuritySeverity.MEDIUM } -> RiskLevel.MEDIUM
+            else -> RiskLevel.LOW
+        }
+        val title = _analyzerState.value.customDiffTitle.trim().ifBlank { "Static Security Scan" }
+        val record = CodeReviewRecord(
+            userId = currentUserId,
+            repoFullName = "Static Scan",
+            prNumber = 0L,
+            title = title,
+            summary = if (findings.isEmpty()) {
+                "Static security scan completed with 0 high-risk coding patterns detected. Run Deep AI Review for logic-level refactoring and semantic security checks."
+            } else {
+                "Static security scanner detected ${findings.size} insecure coding pattern(s) across the submitted diff. Review each finding's remediation below or run Deep AI Review for full refactoring suggestions."
+            },
+            qualityScore = 80L,
+            securityScore = secScore.toLong(),
+            riskLevel = risk.name,
+            additions = diffText.lines().size.toLong(),
+            deletions = 0L,
+            filesChanged = 1L,
+            diffSnippet = diffText.take(12000),
+            securityCount = findings.size.toLong(),
+            refactorCount = 0L,
+            perfCount = 0L,
+            findings = findings
+        )
+        _analyzerState.update {
+            it.copy(
+                activeRawDiff = diffText,
+                staticFindings = findings,
+                activeReview = record,
+                savedReviewId = null,
+                statusBanner = "Instant static scan complete: ${findings.size} finding(s), Security Score $secScore/100."
+            )
+        }
+    }
+
+    private suspend fun runAiAnalysisInternal(
+        repoFullName: String,
+        prNumber: Long,
+        title: String,
+        description: String,
+        sourceUrl: String,
+        diffText: String,
+        additions: Long,
+        deletions: Long,
+        filesChanged: Long,
+        staticFindings: List<SecurityFinding>
+    ) {
+        _analyzerState.update { it.copy(isAnalyzingAi = true, errorMessage = null) }
+        try {
+            // Fire fast TL;DR in parallel with Deep High-Thinking analysis
+            val tldrJob = viewModelScope.launch {
+                val tldr = geminiService.generateQuickTldr(title, diffText)
+                if (!tldr.isNullOrBlank()) {
+                    _analyzerState.update { it.copy(quickTldr = tldr) }
+                }
+            }
+
+            val aiResult = geminiService.analyzeDiffDeeply(
+                repoFullName = repoFullName,
+                prTitle = title,
+                prDescription = description,
+                diffText = diffText,
+                staticFindings = staticFindings
+            )
+            tldrJob.join()
+
+            val mergedFindings = mergeFindings(staticFindings, aiResult.securityFindings)
+            val staticScore = SecurityScannerEngine.calculateSecurityScore(mergedFindings)
+            val finalSecurityScore = minOf(aiResult.securityScore, staticScore)
+            val computedRisk = deriveRiskLevel(aiResult.riskLevel, mergedFindings)
+
+            val reviewRecord = CodeReviewRecord(
+                userId = currentUserId,
+                repoFullName = repoFullName,
+                prNumber = prNumber,
+                title = title,
+                sourceUrl = sourceUrl,
+                summary = aiResult.summary,
+                qualityScore = aiResult.qualityScore.toLong(),
+                securityScore = finalSecurityScore.toLong(),
+                riskLevel = computedRisk.name,
+                additions = additions,
+                deletions = deletions,
+                filesChanged = filesChanged,
+                diffSnippet = diffText.take(12000),
+                securityCount = mergedFindings.size.toLong(),
+                refactorCount = aiResult.refactors.size.toLong(),
+                perfCount = aiResult.performanceTips.size.toLong(),
+                bookmarked = false,
+                notes = "",
+                findings = mergedFindings,
+                refactors = aiResult.refactors,
+                performanceTips = aiResult.performanceTips
+            )
+
+            val saveResult = firestoreRepository.saveReview(reviewRecord)
+            val savedId = saveResult.getOrNull()
+
+            _analyzerState.update {
+                it.copy(
+                    isAnalyzingAi = false,
+                    activeReview = reviewRecord.copy(id = savedId.orEmpty()),
+                    savedReviewId = savedId,
+                    statusBanner = if (savedId != null) {
+                        "Deep review complete & synced to cloud (${aiResult.refactors.size} refactors, ${mergedFindings.size} security findings)."
+                    } else {
+                        "Deep review complete (cloud sync warning: ${saveResult.exceptionOrNull()?.localizedMessage ?: "retry later"})."
+                    }
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "AI analysis failed", e)
+            _analyzerState.update {
+                it.copy(
+                    isAnalyzingAi = false,
+                    errorMessage = e.localizedMessage ?: "AI analysis failed. Check connectivity and try again."
+                )
+            }
+        }
+    }
+
+    fun verifyActiveReviewWithGoogleSearch() {
+        val review = _analyzerState.value.activeReview ?: return
+        _analyzerState.update { it.copy(isVerifyingSearch = true, errorMessage = null) }
+
+        viewModelScope.launch {
+            try {
+                val advisory = geminiService.verifyWithGoogleSearch(
+                    repoFullName = review.repoFullName,
+                    prTitle = review.title,
+                    diffExcerpt = _analyzerState.value.activeRawDiff.ifBlank { review.diffSnippet },
+                    findings = review.findings
+                )
+                val savedId = _analyzerState.value.savedReviewId ?: review.id.ifBlank { null }
+                if (!savedId.isNullOrBlank()) {
+                    firestoreRepository.attachGroundingSummary(savedId, advisory.summaryText)
+                }
+                _analyzerState.update {
+                    it.copy(
+                        isVerifyingSearch = false,
+                        groundingAdvisory = advisory,
+                        activeReview = it.activeReview?.copy(groundingSummary = advisory.summaryText),
+                        statusBanner = "Google Search verification complete (${advisory.sources.size} source(s) cited)."
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Search grounding failed", e)
+                _analyzerState.update {
+                    it.copy(
+                        isVerifyingSearch = false,
+                        errorMessage = e.localizedMessage ?: "Google Search verification failed."
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadReviewIntoWorkspace(record: CodeReviewRecord) {
+        _analyzerState.update {
+            it.copy(
+                activeReview = record,
+                savedReviewId = record.id.ifBlank { null },
+                activeRawDiff = record.diffSnippet,
+                staticFindings = record.findings.filter { f -> f.source == "STATIC_SCANNER" },
+                quickTldr = null,
+                groundingAdvisory = if (record.groundingSummary.isNotBlank()) {
+                    GroundingAdvisory(record.groundingSummary, emptyList())
+                } else null,
+                statusBanner = "Loaded saved review: ${record.title}"
+            )
+        }
+    }
+
+    fun trackBrowsedRepository() {
+        val fullName = _analyzerState.value.browsedRepoFullName ?: return
+        val parts = fullName.split("/")
+        if (parts.size != 2) return
+        val repo = TrackedRepo(
+            userId = currentUserId,
+            owner = parts[0],
+            name = parts[1],
+            fullName = fullName,
+            defaultBranch = _analyzerState.value.browsedRepoBranch,
+            description = _analyzerState.value.browsedRepoDescription
+        )
+        viewModelScope.launch {
+            firestoreRepository.saveTrackedRepo(repo).fold(
+                onSuccess = {
+                    _analyzerState.update { it.copy(statusBanner = "Tracked $fullName in your cloud workspace.") }
+                },
+                onFailure = { e ->
+                    _analyzerState.update { it.copy(errorMessage = e.localizedMessage ?: "Could not save repository.") }
+                }
+            )
+        }
+    }
+
+    fun deleteTrackedRepo(repoId: String) {
+        viewModelScope.launch {
+            firestoreRepository.deleteTrackedRepo(repoId)
+        }
+    }
+
+    fun toggleBookmark(record: CodeReviewRecord) {
+        if (record.id.isBlank()) return
+        viewModelScope.launch {
+            firestoreRepository.toggleBookmark(record.id, !record.bookmarked).onFailure { e ->
+                _analyzerState.update { it.copy(errorMessage = e.localizedMessage ?: "Failed to update bookmark.") }
+            }
+        }
+    }
+
+    fun updateReviewNotes(reviewId: String, notes: String) {
+        if (reviewId.isBlank()) return
+        viewModelScope.launch {
+            firestoreRepository.updateNotes(reviewId, notes).fold(
+                onSuccess = {
+                    _analyzerState.update { state ->
+                        val updatedActive = if (state.activeReview?.id == reviewId) {
+                            state.activeReview.copy(notes = notes)
+                        } else state.activeReview
+                        state.copy(activeReview = updatedActive, statusBanner = "Review notes saved.")
+                    }
+                },
+                onFailure = { e ->
+                    _analyzerState.update { it.copy(errorMessage = e.localizedMessage ?: "Failed to save notes.") }
+                }
+            )
+        }
+    }
+
+    fun deleteReview(reviewId: String) {
+        if (reviewId.isBlank()) return
+        viewModelScope.launch {
+            firestoreRepository.deleteReview(reviewId).onFailure { e ->
+                _analyzerState.update { it.copy(errorMessage = e.localizedMessage ?: "Failed to delete review.") }
+            }
+        }
+    }
+
+    fun sendChatMessage(rawPrompt: String) {
+        val message = rawPrompt.trim()
+        if (message.isEmpty() || _chatState.value.isStreaming) return
+
+        val activeReview = _analyzerState.value.activeReview
+        val contextTitle = activeReview?.let {
+            if (it.prNumber > 0) "${it.repoFullName} #${it.prNumber}" else it.title
+        }.orEmpty()
+        val activeDiff = _analyzerState.value.activeRawDiff.ifBlank { activeReview?.diffSnippet.orEmpty() }
+
+        val historySnapshot = (chatMessagesState.value as? UiState.Success)?.data.orEmpty()
+
+        _chatState.update { it.copy(isStreaming = true, streamingReply = "", errorMessage = null) }
+
+        viewModelScope.launch {
+            // Persist user turn to Firestore first
+            firestoreRepository.saveChatMessage(
+                role = "user",
+                text = message,
+                contextTitle = contextTitle
+            )
+
+            val accumulator = StringBuilder()
+            try {
+                withTimeout(60_000L) {
+                    geminiService.streamChatReply(
+                        historyRecords = historySnapshot,
+                        userMessage = message,
+                        activeContextHeader = contextTitle.ifBlank { null },
+                        activeDiffExcerpt = activeDiff.ifBlank { null }
+                    ).collect { chunk ->
+                        accumulator.append(chunk)
+                        _chatState.update { it.copy(streamingReply = accumulator.toString()) }
+                    }
+                }
+                val finalReply = accumulator.toString().trim()
+                if (finalReply.isNotBlank()) {
+                    firestoreRepository.saveChatMessage(
+                        role = "model",
+                        text = finalReply,
+                        contextTitle = contextTitle
+                    )
+                    _chatState.update { it.copy(isStreaming = false, streamingReply = "") }
+                } else {
+                    _chatState.update {
+                        it.copy(
+                            isStreaming = false,
+                            streamingReply = "",
+                            errorMessage = "Gemini returned an empty response."
+                        )
+                    }
+                }
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "Chat stream timed out", e)
+                _chatState.update {
+                    it.copy(
+                        isStreaming = false,
+                        streamingReply = "",
+                        errorMessage = "Response timed out after 60 seconds. Please try again."
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Chat stream failed", e)
+                _chatState.update {
+                    it.copy(
+                        isStreaming = false,
+                        streamingReply = "",
+                        errorMessage = e.localizedMessage ?: "Failed to generate chat response."
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearChatHistory() {
+        val currentMessages = (chatMessagesState.value as? UiState.Success)?.data.orEmpty()
+        if (currentMessages.isEmpty()) return
+        viewModelScope.launch {
+            firestoreRepository.clearChatHistory(currentMessages.map { it.id })
+        }
+    }
+
+    fun loadVulnerableSampleDiff() {
+        _analyzerState.update {
+            it.copy(
+                customDiffTitle = "UserAuthRepository & SyncService PR #412",
+                customDiffText = SAMPLE_VULNERABLE_KOTLIN_DIFF,
+                errorMessage = null,
+                statusBanner = "Loaded sample Kotlin diff containing secrets, SQLi, insecure storage, and heavy loop patterns for testing."
+            )
+        }
+    }
+
+    private fun mergeFindings(
+        staticFindings: List<SecurityFinding>,
+        aiFindings: List<SecurityFinding>
+    ): List<SecurityFinding> {
+        val result = mutableListOf<SecurityFinding>()
+        val seen = mutableSetOf<String>()
+        for (f in staticFindings + aiFindings) {
+            val key = "${f.category}|${f.title.lowercase().take(28)}|${f.filePath.lowercase()}"
+            if (seen.add(key)) {
+                result.add(f)
+            }
+        }
+        return result.sortedByDescending { it.severityEnum().rank }.take(30)
+    }
+
+    private fun deriveRiskLevel(aiRisk: RiskLevel, findings: List<SecurityFinding>): RiskLevel {
+        val maxFinding = findings.maxOfOrNull { it.severityEnum().rank } ?: 0
+        val findingRisk = when (maxFinding) {
+            4 -> RiskLevel.CRITICAL
+            3 -> RiskLevel.HIGH
+            2 -> RiskLevel.MEDIUM
+            else -> RiskLevel.LOW
+        }
+        return if (findingRisk.ordinal > aiRisk.ordinal) findingRisk else aiRisk
+    }
+
+    private companion object {
+        const val TAG = "DiffCraftVM"
+        const val STOP_TIMEOUT_MILLIS = 5000L
+
+        val SAMPLE_VULNERABLE_KOTLIN_DIFF = """
+            ### File: app/src/main/java/com/acme/auth/UserAuthRepository.kt (modified, +34/-6)
+            @@ -14,6 +14,38 @@ class UserAuthRepository(private val db: SQLiteDatabase, private val ctx: Context) {
+            +    private val apiKey = "AIzaSyD9f8g7H6j5K4l3M2n1O0p9Q8r7S6t5U4v"
+            +    private val endpoint = "http://api.acme-internal.example.com/v1/login"
+            +
+            +    fun findUser(u: String, p: String): Boolean {
+            +        val q = "SELECT * FROM users WHERE username = '" + u + "' AND pass = '${'$'}p'"
+            +        val c = db.rawQuery(q, null)
+            +        val ok = c.count > 0
+            +        c.close()
+            +        if (ok) {
+            +            val prefs = ctx.getSharedPreferences("auth_prefs", Context.MODE_WORLD_READABLE)
+            +            prefs.edit().putString("auth_token", "Bearer_${'$'}p").apply()
+            +            Log.d("AuthRepo", "Logged in with password=" + p)
+            +        }
+            +        return ok
+            +    }
+            +
+            +    fun deduplicateAndRank(list: List<String>, all: List<String>): List<String> {
+            +        var res = mutableListOf<String>()
+            +        for (x in list) {
+            +            for (y in all) {
+            +                if (x == y) {
+            +                    if (!res.contains(x)) {
+            +                        res.add(x)
+            +                    }
+            +                }
+            +            }
+            +        }
+            +        var out = ""
+            +        for (i in 0 until res.size) {
+            +            out = out + res[i] + ","
+            +        }
+            +        return res
+            +    }
+            }
+        """.trimIndent()
+    }
+}
