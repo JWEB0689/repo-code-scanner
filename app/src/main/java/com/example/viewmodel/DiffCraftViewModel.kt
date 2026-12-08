@@ -5,9 +5,12 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ai.GeminiCodeReviewService
+import com.example.data.ai.ReviewFixInputFile
+import com.example.data.diff.UnifiedDiffBuilder
 import com.example.data.github.DeviceAuthorizationChallenge
 import com.example.data.github.GitHubOAuthManager
 import com.example.data.github.GitHubOAuthSession
+import com.example.data.github.GitHubRepoFileSnapshot
 import com.example.data.github.GitHubRepository
 import com.example.data.github.GitHubTargetParser
 import com.example.data.github.GitHubUserRepoSummary
@@ -18,6 +21,8 @@ import com.example.data.model.CodeReviewRecord
 import com.example.data.model.GitHubPrPayload
 import com.example.data.model.GitHubPrSummaryItem
 import com.example.data.model.GroundingAdvisory
+import com.example.data.model.ReviewFixFilePatch
+import com.example.data.model.ReviewFixPlan
 import com.example.data.model.RiskLevel
 import com.example.data.model.SecurityFinding
 import com.example.data.model.SecuritySeverity
@@ -103,6 +108,17 @@ data class ChatUiState(
     val isStreaming: Boolean = false,
     val streamingReply: String = "",
     val errorMessage: String? = null
+)
+
+data class ReviewFixUiState(
+    val isSheetVisible: Boolean = false,
+    val isGenerating: Boolean = false,
+    val isCommitting: Boolean = false,
+    val progressMessage: String? = null,
+    val fixPlan: ReviewFixPlan? = null,
+    val commitMessage: String = "",
+    val errorMessage: String? = null,
+    val successMessage: String? = null
 )
 
 class DiffCraftViewModel(
@@ -217,6 +233,9 @@ class DiffCraftViewModel(
 
     private val _chatState = MutableStateFlow(ChatUiState())
     val chatState: StateFlow<ChatUiState> = _chatState.asStateFlow()
+
+    private val _reviewFixState = MutableStateFlow(ReviewFixUiState())
+    val reviewFixState: StateFlow<ReviewFixUiState> = _reviewFixState.asStateFlow()
 
     private var devicePollingJob: Job? = null
 
@@ -1008,6 +1027,365 @@ class DiffCraftViewModel(
                 } else null,
                 statusBanner = "Loaded saved review: ${record.title}"
             )
+        }
+    }
+
+    fun openFixSheetForActiveReview(reviewOverride: CodeReviewRecord? = null) {
+        val review = reviewOverride ?: _analyzerState.value.activeReview ?: return
+        if (reviewOverride != null && _analyzerState.value.activeReview?.id != reviewOverride.id) {
+            loadReviewIntoWorkspace(reviewOverride)
+        }
+        val existingPlan = _reviewFixState.value.fixPlan
+        val reviewKey = review.id.ifBlank { "${review.repoFullName}#${review.prNumber}:${review.title}" }
+        if (existingPlan != null && existingPlan.reviewId == reviewKey && !_reviewFixState.value.isGenerating) {
+            // Re-open ready fix plan and refresh whether GitHub token is now connected
+            val tokenConnected = !currentGitHubAccessToken().isNullOrBlank()
+            val refreshedPlan = if (existingPlan.prNumber > 0L && existingPlan.targetBranch.isNotBlank() && existingPlan.files.any { !it.originalBlobSha.isNullOrBlank() }) {
+                existingPlan.copy(
+                    canCommitToGitHub = tokenConnected,
+                    commitBlockerReason = if (tokenConnected) null else "Connect GitHub (with repo write access) to commit directly to '${existingPlan.targetBranch}'."
+                )
+            } else {
+                existingPlan
+            }
+            _reviewFixState.update {
+                it.copy(isSheetVisible = true, fixPlan = refreshedPlan, errorMessage = null)
+            }
+            return
+        }
+        generateFixForReview(review, reviewKey)
+    }
+
+    fun regenerateFixForActiveReview() {
+        val review = _analyzerState.value.activeReview ?: return
+        val reviewKey = review.id.ifBlank { "${review.repoFullName}#${review.prNumber}:${review.title}" }
+        generateFixForReview(review, reviewKey)
+    }
+
+    fun dismissFixSheet() {
+        _reviewFixState.update { it.copy(isSheetVisible = false) }
+    }
+
+    fun updateFixCommitMessage(message: String) {
+        _reviewFixState.update { it.copy(commitMessage = message) }
+    }
+
+    fun toggleFixFileSelection(filePath: String) {
+        _reviewFixState.update { state ->
+            val plan = state.fixPlan ?: return@update state
+            val updatedFiles = plan.files.map { file ->
+                if (file.filePath == filePath && !file.isCommitted) {
+                    file.copy(selectedForCommit = !file.selectedForCommit)
+                } else {
+                    file
+                }
+            }
+            state.copy(fixPlan = plan.copy(files = updatedFiles))
+        }
+    }
+
+    private fun generateFixForReview(review: CodeReviewRecord, reviewKey: String) {
+        _reviewFixState.value = ReviewFixUiState(
+            isSheetVisible = true,
+            isGenerating = true,
+            progressMessage = "Preparing source files from review..."
+        )
+
+        viewModelScope.launch {
+            try {
+                val token = currentGitHubAccessToken()
+                val isGitHubPr = review.prNumber > 0L && review.repoFullName.contains("/")
+                var targetOwner = ""
+                var targetRepo = ""
+                var targetBranch = ""
+                val fetchedSnapshots = LinkedHashMap<String, GitHubRepoFileSnapshot>()
+
+                if (isGitHubPr) {
+                    val parts = review.repoFullName.split("/")
+                    val baseOwner = parts.getOrNull(0)?.trim().orEmpty()
+                    val baseRepo = parts.getOrNull(1)?.trim().orEmpty()
+
+                    val cachedPayload = _analyzerState.value.activePrPayload
+                    val prPayload = if (
+                        cachedPayload != null &&
+                        cachedPayload.fullRepoName.equals(review.repoFullName, ignoreCase = true) &&
+                        cachedPayload.number.toLong() == review.prNumber
+                    ) {
+                        cachedPayload
+                    } else {
+                        _reviewFixState.update { it.copy(progressMessage = "Fetching PR #${review.prNumber} metadata from GitHub...") }
+                        gitHubRepository.fetchPullRequestWithFiles(baseOwner, baseRepo, review.prNumber.toInt(), token)
+                            .getOrNull()
+                    }
+
+                    if (prPayload != null) {
+                        targetOwner = prPayload.headRepoOwner.ifBlank { baseOwner }
+                        targetRepo = prPayload.headRepoName.ifBlank { baseRepo }
+                        targetBranch = prPayload.headBranch
+
+                        val mentionedPaths = buildSet {
+                            review.findings.forEach { if (it.filePath.isNotBlank()) add(it.filePath.lowercase()) }
+                            review.refactors.forEach { if (it.filePath.isNotBlank()) add(it.filePath.lowercase()) }
+                        }
+                        val candidateFiles = prPayload.files
+                            .filter { f ->
+                                f.status != "removed" &&
+                                    !f.filename.endsWith(".lock") &&
+                                    !f.filename.endsWith(".png") &&
+                                    !f.filename.endsWith(".jpg") &&
+                                    !f.filename.endsWith(".webp") &&
+                                    !f.filename.endsWith(".jar")
+                            }
+                            .sortedByDescending { f ->
+                                val lower = f.filename.lowercase()
+                                val mentioned = mentionedPaths.any { m -> lower.endsWith(m) || m.endsWith(lower) || lower.contains(m) }
+                                (if (mentioned) 10_000 else 0) + f.additions + f.deletions
+                            }
+                            .take(4)
+
+                        if (targetBranch.isNotBlank() && candidateFiles.isNotEmpty()) {
+                            _reviewFixState.update {
+                                it.copy(progressMessage = "Fetching ${candidateFiles.size} file(s) from branch '$targetBranch'...")
+                            }
+                            for (file in candidateFiles) {
+                                val snapshot = gitHubRepository.fetchFileContent(
+                                    owner = targetOwner,
+                                    repo = targetRepo,
+                                    filePath = file.filename,
+                                    ref = targetBranch,
+                                    token = token
+                                ).getOrNull()
+                                if (snapshot != null && snapshot.content.length <= 28_000) {
+                                    fetchedSnapshots[snapshot.path] = snapshot
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val inputFiles: List<ReviewFixInputFile>
+                val isBackedByGitHubFiles: Boolean
+
+                if (fetchedSnapshots.isNotEmpty()) {
+                    isBackedByGitHubFiles = true
+                    inputFiles = fetchedSnapshots.values.map { snap ->
+                        ReviewFixInputFile(filePath = snap.path, content = snap.content)
+                    }
+                } else {
+                    isBackedByGitHubFiles = false
+                    val rawSnippet = _analyzerState.value.activeRawDiff.ifBlank { review.diffSnippet }
+                    if (rawSnippet.isBlank()) {
+                        throw IllegalStateException("No source code or diff text is available for this review.")
+                    }
+                    val inferredPath = Regex("""### File:\s*([^\s(]+)""")
+                        .find(rawSnippet)?.groupValues?.getOrNull(1)
+                        ?: review.findings.firstOrNull { it.filePath.isNotBlank() }?.filePath
+                        ?: review.refactors.firstOrNull { it.filePath.isNotBlank() }?.filePath
+                        ?: "ReviewedCode.kt"
+                    val cleanOriginal = UnifiedDiffBuilder.extractTargetCodeFromSnippet(rawSnippet)
+                    inputFiles = listOf(ReviewFixInputFile(filePath = inferredPath, content = cleanOriginal))
+                }
+
+                _reviewFixState.update {
+                    it.copy(progressMessage = "Gemini is generating fixes for ${inputFiles.size} file(s)...")
+                }
+
+                val aiFix = geminiService.generateFixForReview(
+                    repoFullName = review.repoFullName.ifBlank { "Custom Diff" },
+                    prTitle = review.title.ifBlank { "Code Review Fix" },
+                    reviewSummary = review.summary,
+                    securityFindings = review.findings,
+                    refactors = review.refactors,
+                    performanceTips = review.performanceTips,
+                    inputFiles = inputFiles
+                )
+
+                val originalLookup = inputFiles.associateBy { it.filePath }
+                val patches = aiFix.files.map { generated ->
+                    val matchedInput = originalLookup[generated.filePath]
+                        ?: inputFiles.firstOrNull {
+                            it.filePath.equals(generated.filePath, ignoreCase = true) ||
+                                it.filePath.endsWith("/${generated.filePath}", ignoreCase = true) ||
+                                generated.filePath.endsWith("/${it.filePath}", ignoreCase = true)
+                        }
+                        ?: if (inputFiles.size == 1) inputFiles.first() else null
+
+                    val canonicalPath = matchedInput?.filePath ?: generated.filePath
+                    val originalText = matchedInput?.content.orEmpty()
+                    val snapshot = fetchedSnapshots[canonicalPath]
+                    val diffResult = UnifiedDiffBuilder.build(
+                        filePath = canonicalPath,
+                        originalText = originalText,
+                        updatedText = generated.fixedContent
+                    )
+
+                    ReviewFixFilePatch(
+                        filePath = canonicalPath,
+                        originalContent = originalText,
+                        fixedContent = generated.fixedContent,
+                        unifiedDiff = diffResult.unifiedDiff,
+                        summary = generated.summary,
+                        additions = diffResult.additions,
+                        deletions = diffResult.deletions,
+                        addressedIssues = generated.addressedIssues,
+                        originalBlobSha = snapshot?.sha,
+                        selectedForCommit = diffResult.hasChanges
+                    )
+                }
+
+                val hasCommittableFiles = isBackedByGitHubFiles &&
+                    targetOwner.isNotBlank() &&
+                    targetRepo.isNotBlank() &&
+                    targetBranch.isNotBlank() &&
+                    patches.any { !it.originalBlobSha.isNullOrBlank() && it.hasChanges }
+
+                val canCommit = hasCommittableFiles && !token.isNullOrBlank()
+                val blockerReason = when {
+                    !isGitHubPr -> "Custom pasted diff review — inspect the exact diff below and copy the patch or fixed file."
+                    !hasCommittableFiles -> "Could not load full live file content from branch '$targetBranch'. Review the generated diff below or reconnect GitHub."
+                    token.isNullOrBlank() -> "Connect GitHub (Personal Access Token with 'repo' scope) to commit directly to '$targetBranch'."
+                    else -> null
+                }
+
+                val plan = ReviewFixPlan(
+                    reviewId = reviewKey,
+                    reviewTitle = review.title.ifBlank { "Code Review Fix" },
+                    repoOwner = targetOwner,
+                    repoName = targetRepo,
+                    prNumber = review.prNumber,
+                    targetBranch = targetBranch,
+                    fixSummary = aiFix.fixSummary,
+                    suggestedCommitMessage = aiFix.commitMessage,
+                    files = patches,
+                    canCommitToGitHub = canCommit,
+                    commitBlockerReason = blockerReason,
+                    modelUsed = aiFix.modelUsed
+                )
+
+                _reviewFixState.update {
+                    it.copy(
+                        isGenerating = false,
+                        progressMessage = null,
+                        fixPlan = plan,
+                        commitMessage = aiFix.commitMessage,
+                        errorMessage = null,
+                        successMessage = null
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to generate automated review fix", e)
+                _reviewFixState.update {
+                    it.copy(
+                        isGenerating = false,
+                        progressMessage = null,
+                        errorMessage = e.localizedMessage ?: "Failed to generate fixes for this review."
+                    )
+                }
+            }
+        }
+    }
+
+    fun commitSelectedFixesToGitHub() {
+        val state = _reviewFixState.value
+        val plan = state.fixPlan ?: return
+        val token = currentGitHubAccessToken()
+        if (token.isNullOrBlank()) {
+            _reviewFixState.update {
+                it.copy(errorMessage = "Connect GitHub with a Personal Access Token (repo scope) to push commits.")
+            }
+            return
+        }
+        val toCommit = plan.files.filter {
+            it.selectedForCommit && it.hasChanges && !it.isCommitted && !it.originalBlobSha.isNullOrBlank()
+        }
+        if (toCommit.isEmpty()) {
+            _reviewFixState.update {
+                it.copy(errorMessage = "Select at least one modified file to commit.")
+            }
+            return
+        }
+        val commitMsg = state.commitMessage.trim().ifBlank { plan.suggestedCommitMessage }
+
+        _reviewFixState.update {
+            it.copy(
+                isCommitting = true,
+                progressMessage = "Committing ${toCommit.size} file(s) to ${plan.targetBranch}...",
+                errorMessage = null,
+                successMessage = null
+            )
+        }
+
+        viewModelScope.launch {
+            var currentPlan = plan
+            var committedCount = 0
+            var firstError: String? = null
+
+            for ((idx, filePatch) in toCommit.withIndex()) {
+                _reviewFixState.update {
+                    it.copy(progressMessage = "Pushing (${idx + 1}/${toCommit.size}): ${filePatch.filePath}...")
+                }
+                val messageForFile = if (toCommit.size > 1) {
+                    "$commitMsg (${filePatch.filePath.substringAfterLast('/')})"
+                } else {
+                    commitMsg
+                }
+                val result = gitHubRepository.commitFileContent(
+                    owner = currentPlan.repoOwner,
+                    repo = currentPlan.repoName,
+                    filePath = filePatch.filePath,
+                    branch = currentPlan.targetBranch,
+                    commitMessage = messageForFile,
+                    updatedContent = filePatch.fixedContent,
+                    originalBlobSha = filePatch.originalBlobSha,
+                    accessToken = token
+                )
+                result.fold(
+                    onSuccess = { commitRes ->
+                        committedCount++
+                        currentPlan = currentPlan.copy(
+                            files = currentPlan.files.map { f ->
+                                if (f.filePath == filePatch.filePath) {
+                                    f.copy(
+                                        committedSha = commitRes.commitSha,
+                                        committedHtmlUrl = commitRes.htmlUrl,
+                                        commitError = null
+                                    )
+                                } else f
+                            }
+                        )
+                        _reviewFixState.update { it.copy(fixPlan = currentPlan) }
+                    },
+                    onFailure = { e ->
+                        val msg = e.localizedMessage ?: "Failed to commit ${filePatch.filePath}"
+                        if (firstError == null) firstError = msg
+                        currentPlan = currentPlan.copy(
+                            files = currentPlan.files.map { f ->
+                                if (f.filePath == filePatch.filePath) f.copy(commitError = msg) else f
+                            }
+                        )
+                        _reviewFixState.update { it.copy(fixPlan = currentPlan) }
+                    }
+                )
+            }
+
+            _reviewFixState.update {
+                it.copy(
+                    isCommitting = false,
+                    progressMessage = null,
+                    fixPlan = currentPlan,
+                    errorMessage = firstError,
+                    successMessage = if (committedCount > 0) {
+                        "Committed $committedCount file(s) directly to '${currentPlan.targetBranch}' on GitHub."
+                    } else null
+                )
+            }
+            if (committedCount > 0) {
+                _analyzerState.update {
+                    it.copy(statusBanner = "Committed $committedCount fix file(s) to ${currentPlan.repoFullName} (${currentPlan.targetBranch}).")
+                }
+            }
         }
     }
 

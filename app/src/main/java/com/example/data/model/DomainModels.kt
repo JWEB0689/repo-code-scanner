@@ -260,9 +260,12 @@ data class GitHubPrPayload(
     val deletions: Int,
     val changedFiles: Int,
     val state: String,
-    val files: List<PrFileChange>
+    val files: List<PrFileChange>,
+    val headRepoOwner: String = owner,
+    val headRepoName: String = repo
 ) {
     val fullRepoName: String get() = "$owner/$repo"
+    val targetHeadRepoFullName: String get() = "$headRepoOwner/$headRepoName"
 
     fun buildCombinedDiff(maxChars: Int = 24000): String {
         val sb = StringBuilder()
@@ -293,3 +296,43 @@ data class GitHubPrSummaryItem(
     val htmlUrl: String = "",
     val merged: Boolean = false
 )
+
+data class ReviewFixFilePatch(
+    val filePath: String,
+    val originalContent: String,
+    val fixedContent: String,
+    val unifiedDiff: String,
+    val summary: String,
+    val additions: Int,
+    val deletions: Int,
+    val addressedIssues: List<String> = emptyList(),
+    val originalBlobSha: String? = null,
+    val selectedForCommit: Boolean = true,
+    val committedSha: String? = null,
+    val committedHtmlUrl: String? = null,
+    val commitError: String? = null
+) {
+    val hasChanges: Boolean get() = additions > 0 || deletions > 0
+    val isCommitted: Boolean get() = !committedSha.isNullOrBlank()
+}
+
+data class ReviewFixPlan(
+    val reviewId: String,
+    val reviewTitle: String,
+    val repoOwner: String,
+    val repoName: String,
+    val prNumber: Long,
+    val targetBranch: String,
+    val fixSummary: String,
+    val suggestedCommitMessage: String,
+    val files: List<ReviewFixFilePatch>,
+    val canCommitToGitHub: Boolean,
+    val commitBlockerReason: String? = null,
+    val modelUsed: String = ""
+) {
+    val repoFullName: String
+        get() = if (repoOwner.isNotBlank() && repoName.isNotBlank()) "$repoOwner/$repoName" else "Custom Diff"
+    val totalAdditions: Int get() = files.filter { it.selectedForCommit }.sumOf { it.additions }
+    val totalDeletions: Int get() = files.filter { it.selectedForCommit }.sumOf { it.deletions }
+    val selectedFileCount: Int get() = files.count { it.selectedForCommit && it.hasChanges && !it.isCommitted }
+}

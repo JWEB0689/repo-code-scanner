@@ -115,8 +115,8 @@ fun onGoogleSignInClicked(
     onAuthCancelled: () -> Unit = {}
 ) {
     val clientId = resolveDefaultWebClientId(context)
-    if (clientId == null) {
-        onAuthError("Google Sign-In configuration missing: google-services.json was not included in this build.")
+    if (clientId == null || clientId.startsWith("000000000000-")) {
+        onAuthError("This APK was built without real Firebase credentials. Tap 'Continue Without Login (Use API Keys)' below, or add GOOGLE_SERVICES_JSON and DEBUG_KEYSTORE_BASE64 to GitHub Secrets.")
         return
     }
     val activity = context.findActivity()
@@ -141,6 +141,9 @@ fun onGoogleSignInClicked(
         } catch (e: GetCredentialCancellationException) {
             Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
             onAuthCancelled()
+            onAuthError(
+                "Google Sign-In did not complete (${e.message ?: "cancelled"}). If you tapped your account and returned here, this APK's signing SHA-1 may not match Firebase — use 'Continue Without Login (Use API Keys)' below or add your matching keystore & google-services.json to GitHub Secrets."
+            )
         } catch (e: Exception) {
             Log.e("Auth", "Google Sign-In failed", e)
             onAuthError(e.localizedMessage ?: "Sign in failed. Please try again.")

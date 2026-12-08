@@ -11,14 +11,22 @@ import com.example.data.model.SecurityCategory
 import com.example.data.model.SecurityFinding
 import com.example.data.model.SecuritySeverity
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.mapNotNull
@@ -47,11 +55,47 @@ data class AiCodeAnalysisResult(
     val fromCache: Boolean = false
 )
 
+data class ReviewFixInputFile(
+    val filePath: String,
+    val content: String
+)
+
+data class AiGeneratedFileFix(
+    val filePath: String,
+    val summary: String,
+    val addressedIssues: List<String>,
+    val fixedContent: String
+)
+
+data class AiReviewFixResult(
+    val fixSummary: String,
+    val commitMessage: String,
+    val files: List<AiGeneratedFileFix>,
+    val modelUsed: String
+)
+
 private const val TAG = "GeminiCodeReviewService"
 
 // Free-tier Gemini models (billing NOT required)
+const val MODEL_PRIMARY_FIREBASE = "gemini-4-hydrogen"
 const val MODEL_STANDARD_FREE = "gemini-3.8-flash"
 const val MODEL_LITE_FREE = "gemini-3.5-flash-lite"
+
+private const val FIX_PRIMARY_TIMEOUT_MS = 25_000L
+private const val FIX_FALLBACK_TIMEOUT_MS = 35_000L
+private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded"
+)
 
 /**
  * Strips lockfiles, minified bundles, and excess unchanged context lines so Gemini focuses
@@ -277,6 +321,59 @@ class GeminiCodeReviewService(
         )
     }
 
+    private val fixSystemText = """
+        You are DiffCraft's Automated Code Fix Engine.
+        Given source file(s) and code review findings (security vulnerabilities, refactoring suggestions, and performance tips):
+        1. Apply clean, minimal, production-ready fixes directly to the provided source file(s).
+        2. Preserve all existing imports, package declarations, unrelated logic, and formatting outside the lines you fix.
+        3. Return the COMPLETE updated file content for each modified file in `fixedContent` (never omit unchanged sections with ellipses like `// ...`).
+        4. Never hardcode secrets or placeholders that break compilation; use safe patterns (e.g., BuildConfig / encrypted storage / parameterized queries / secure defaults).
+        5. Provide a clear conventional commit message (e.g., "fix: resolve SQL injection and harden token storage").
+    """.trimIndent()
+
+    private val reviewFixResponseSchema = Schema.obj(
+        properties = mapOf(
+            "fixSummary" to Schema.string(description = "Concise summary of all fixes applied across the files."),
+            "commitMessage" to Schema.string(description = "Conventional git commit message (max 72 chars) describing the fixes."),
+            "files" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "filePath" to Schema.string(description = "Exact path of the file being fixed."),
+                        "summary" to Schema.string(description = "Short explanation of changes made in this file."),
+                        "addressedIssues" to Schema.array(
+                            items = Schema.string(),
+                            description = "Titles of security findings, refactors, or perf tips resolved in this file."
+                        ),
+                        "fixedContent" to Schema.string(description = "Complete updated source file text ready to commit, with no markdown fences.")
+                    )
+                ),
+                description = "List of fixed files with complete updated content."
+            )
+        )
+    )
+
+    private fun createFixModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = reviewFixResponseSchema
+                maxOutputTokens = 8192
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            },
+            systemInstruction = content { text(fixSystemText) }
+        )
+
+    private val primaryFixModel by lazy {
+        createFixModel(MODEL_PRIMARY_FIREBASE, ThinkingLevel.LOW)
+    }
+
+    private val fallbackFixModel by lazy {
+        createFixModel(MODEL_LITE_FREE, ThinkingLevel.MINIMAL)
+    }
+
     private val chatModel by lazy {
         Firebase.ai.generativeModel(
             modelName = MODEL_STANDARD_FREE,
@@ -290,6 +387,16 @@ class GeminiCodeReviewService(
                 )
             }
         )
+    }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (e is ServerException) {
+            val msg = e.message.orEmpty().lowercase()
+            if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) return false
+            return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) || TRANSIENT_PHRASES.any { it in msg }
+        }
+        return false
     }
 
     private fun activeUserApiKey(): String? =
@@ -413,6 +520,115 @@ class GeminiCodeReviewService(
                 e
             )
         }
+    }
+
+    /**
+     * Generates concrete, complete fixed file contents addressing the review's security findings,
+     * refactorings, and performance tips so the user can preview exact line diffs and commit.
+     */
+    suspend fun generateFixForReview(
+        repoFullName: String,
+        prTitle: String,
+        reviewSummary: String,
+        securityFindings: List<SecurityFinding>,
+        refactors: List<RefactorSuggestion>,
+        performanceTips: List<String>,
+        inputFiles: List<ReviewFixInputFile>
+    ): AiReviewFixResult {
+        require(inputFiles.isNotEmpty()) { "No source files available to fix." }
+
+        val prompt = buildString {
+            appendLine("Repository: $repoFullName")
+            appendLine("Review Title: $prTitle")
+            if (reviewSummary.isNotBlank()) {
+                appendLine("Review Summary: ${reviewSummary.take(1000)}")
+            }
+            if (securityFindings.isNotEmpty()) {
+                appendLine("\nSecurity Findings to Fix:")
+                securityFindings.take(10).forEachIndexed { idx, f ->
+                    appendLine("${idx + 1}. [${f.severity}] ${f.title} (${f.filePath} ${f.lineHint}): ${f.description} | Remediation: ${f.remediation}")
+                }
+            }
+            if (refactors.isNotEmpty()) {
+                appendLine("\nRefactoring Suggestions to Apply:")
+                refactors.take(8).forEachIndexed { idx, r ->
+                    appendLine("${idx + 1}. [${r.impact}] ${r.title} (${r.filePath}): ${r.explanation}")
+                    if (r.afterCode.isNotBlank()) {
+                        appendLine("   Suggested snippet:\n${r.afterCode.take(500)}")
+                    }
+                }
+            }
+            if (performanceTips.isNotEmpty()) {
+                appendLine("\nPerformance Tips to Apply:")
+                performanceTips.take(6).forEachIndexed { idx, tip ->
+                    appendLine("${idx + 1}. $tip")
+                }
+            }
+            appendLine("\nSource Files to Update (return the FULL fixed content for every modified file):")
+            inputFiles.forEach { file ->
+                appendLine("===== FILE: ${file.filePath} =====")
+                appendLine(file.content.take(18_000))
+                appendLine("===== END FILE: ${file.filePath} =====\n")
+            }
+        }
+
+        val userKey = activeUserApiKey()
+        if (userKey != null) {
+            return generateFixViaDirectApiKey(userKey, prompt)
+        }
+
+        val (rawJson, usedModel) = try {
+            val primaryJson = withTimeout(FIX_PRIMARY_TIMEOUT_MS) {
+                val sb = StringBuilder()
+                primaryFixModel.generateContentStream(prompt).collect { chunk ->
+                    sb.append(chunk.text.orEmpty())
+                }
+                sb.toString()
+            }
+            primaryJson to MODEL_PRIMARY_FIREBASE
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary fix model timed out; falling back to $MODEL_LITE_FREE", e)
+            streamFixWithFallback(prompt) to MODEL_LITE_FREE
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                Log.e(TAG, "Firebase AI fix generation failed", e)
+                throw IllegalStateException(
+                    "${e.localizedMessage ?: "Failed to generate fix."} Tap the Key icon to use your free Gemini API key if running a standalone APK.",
+                    e
+                )
+            }
+            Log.w(TAG, "Primary fix model hit transient error; falling back to $MODEL_LITE_FREE", e)
+            streamFixWithFallback(prompt) to MODEL_LITE_FREE
+        }
+
+        if (rawJson.isBlank()) {
+            throw IllegalStateException("Gemini returned an empty fix response. Please retry.")
+        }
+        return parseReviewFixJson(rawJson, modelUsed = usedModel)
+    }
+
+    private suspend fun streamFixWithFallback(prompt: String): String = try {
+        withTimeout(FIX_FALLBACK_TIMEOUT_MS) {
+            val sb = StringBuilder()
+            fallbackFixModel.generateContentStream(prompt).collect { chunk ->
+                sb.append(chunk.text.orEmpty())
+            }
+            sb.toString()
+        }
+    } catch (e: TimeoutCancellationException) {
+        Log.e(TAG, "Fallback fix model timed out", e)
+        throw IllegalStateException("Fix generation timed out. Try again on a smaller PR or fewer files.", e)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Fallback fix model failed", e)
+        throw IllegalStateException(
+            "${e.localizedMessage ?: "Failed to generate review fix."}",
+            e
+        )
     }
 
     suspend fun verifyWithGoogleSearch(
@@ -554,6 +770,42 @@ class GeminiCodeReviewService(
         parseAnalysisJson(rawText, modelUsed = "$preferredModel (API key)")
     }
 
+    private suspend fun generateFixViaDirectApiKey(
+        apiKey: String,
+        prompt: String
+    ): AiReviewFixResult = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put(
+                "system_instruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", fixSystemText)))
+            )
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject()
+                    .put("responseMimeType", "application/json")
+                    .put("responseSchema", buildRestReviewFixSchema())
+                    .put("maxOutputTokens", 8192)
+            )
+        }
+
+        val responseJson = executeDirectGenerateContent(
+            apiKey = apiKey,
+            modelName = MODEL_STANDARD_FREE,
+            requestBodyJson = payload
+        )
+        val rawText = extractFirstCandidateText(responseJson)
+            ?: throw IllegalStateException("Gemini API returned an empty fix response.")
+        parseReviewFixJson(rawText, modelUsed = "$MODEL_STANDARD_FREE (API key)")
+    }
+
     private suspend fun verifySearchViaDirectApiKey(
         apiKey: String,
         prompt: String
@@ -667,10 +919,11 @@ class GeminiCodeReviewService(
                         JSONObject(responseBody).optJSONObject("error")?.optString("message")
                     }.getOrNull()?.takeIf { it.isNotBlank() }
                         ?: "Gemini API error (HTTP ${response.code})"
-                    lastError = IllegalStateException(apiMessage)
+                    val apiError = IllegalStateException(apiMessage)
+                    lastError = apiError
                     // Only try fallback model on 404 model-not-found
                     if (response.code != 404) {
-                        throw lastError!!
+                        throw apiError
                     }
                 }
             } catch (e: CancellationException) {
@@ -859,6 +1112,85 @@ class GeminiCodeReviewService(
             refactors = refactors,
             securityFindings = findings,
             performanceTips = perfTips,
+            modelUsed = modelUsed
+        )
+    }
+
+    private fun buildRestReviewFixSchema(): JSONObject {
+        val fileProps = JSONObject()
+            .put("filePath", JSONObject().put("type", "STRING"))
+            .put("summary", JSONObject().put("type", "STRING"))
+            .put(
+                "addressedIssues",
+                JSONObject()
+                    .put("type", "ARRAY")
+                    .put("items", JSONObject().put("type", "STRING"))
+            )
+            .put("fixedContent", JSONObject().put("type", "STRING"))
+
+        val fileItemSchema = JSONObject()
+            .put("type", "OBJECT")
+            .put("properties", fileProps)
+            .put("required", JSONArray(listOf("filePath", "summary", "addressedIssues", "fixedContent")))
+
+        val rootProps = JSONObject()
+            .put("fixSummary", JSONObject().put("type", "STRING"))
+            .put("commitMessage", JSONObject().put("type", "STRING"))
+            .put(
+                "files",
+                JSONObject()
+                    .put("type", "ARRAY")
+                    .put("items", fileItemSchema)
+            )
+
+        return JSONObject()
+            .put("type", "OBJECT")
+            .put("properties", rootProps)
+            .put("required", JSONArray(listOf("fixSummary", "commitMessage", "files")))
+    }
+
+    private fun parseReviewFixJson(jsonString: String, modelUsed: String): AiReviewFixResult {
+        val json = JSONObject(jsonString)
+        val fixSummary = json.optString("fixSummary", "Applied review fixes.").trim()
+        val commitMessage = json.optString("commitMessage", "fix: apply DiffCraft code review fixes")
+            .trim()
+            .ifBlank { "fix: apply DiffCraft code review fixes" }
+
+        val files = mutableListOf<AiGeneratedFileFix>()
+        val filesArray = json.optJSONArray("files")
+        if (filesArray != null) {
+            for (i in 0 until filesArray.length()) {
+                val obj = filesArray.optJSONObject(i) ?: continue
+                val filePath = obj.optString("filePath", "").trim()
+                val fixedContent = obj.optString("fixedContent", "")
+                if (filePath.isBlank() || fixedContent.isBlank()) continue
+                val addressed = mutableListOf<String>()
+                val issuesArr = obj.optJSONArray("addressedIssues")
+                if (issuesArr != null) {
+                    for (j in 0 until issuesArr.length()) {
+                        val issue = issuesArr.optString(j).trim()
+                        if (issue.isNotEmpty()) addressed.add(issue)
+                    }
+                }
+                files.add(
+                    AiGeneratedFileFix(
+                        filePath = filePath,
+                        summary = obj.optString("summary", "Updated code based on review findings.").trim(),
+                        addressedIssues = addressed,
+                        fixedContent = fixedContent
+                    )
+                )
+            }
+        }
+
+        if (files.isEmpty()) {
+            throw IllegalStateException("Gemini did not produce any modified file contents. Try regenerating the fix.")
+        }
+
+        return AiReviewFixResult(
+            fixSummary = fixSummary,
+            commitMessage = commitMessage,
+            files = files,
             modelUsed = modelUsed
         )
     }

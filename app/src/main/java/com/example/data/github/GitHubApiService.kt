@@ -15,10 +15,14 @@ import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.HttpException
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
+import android.util.Base64
+import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.Header
+import retrofit2.http.PUT
 import retrofit2.http.Path
 import retrofit2.http.Query
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 data class GitHubUserDto(
@@ -28,7 +32,9 @@ data class GitHubUserDto(
 )
 
 data class GitHubBranchRefDto(
-    @Json(name = "ref") val ref: String = ""
+    @Json(name = "ref") val ref: String = "",
+    @Json(name = "sha") val sha: String = "",
+    @Json(name = "repo") val repo: GitHubRepoDto? = null
 )
 
 data class GitHubPullRequestDto(
@@ -90,6 +96,44 @@ data class GitHubUserRepoSummary(
     val privateRepo: Boolean
 )
 
+data class GitHubFileContentDto(
+    @Json(name = "name") val name: String = "",
+    @Json(name = "path") val path: String = "",
+    @Json(name = "sha") val sha: String = "",
+    @Json(name = "size") val size: Int = 0,
+    @Json(name = "encoding") val encoding: String = "base64",
+    @Json(name = "content") val content: String? = null
+)
+
+data class GitHubCommitFileRequestDto(
+    @Json(name = "message") val message: String,
+    @Json(name = "content") val content: String,
+    @Json(name = "sha") val sha: String? = null,
+    @Json(name = "branch") val branch: String
+)
+
+data class GitHubCommitDetailDto(
+    @Json(name = "sha") val sha: String = "",
+    @Json(name = "html_url") val htmlUrl: String = "",
+    @Json(name = "message") val message: String = ""
+)
+
+data class GitHubCommitFileResponseDto(
+    @Json(name = "commit") val commit: GitHubCommitDetailDto? = null
+)
+
+data class GitHubRepoFileSnapshot(
+    val path: String,
+    val sha: String,
+    val content: String
+)
+
+data class GitHubFileCommitResult(
+    val path: String,
+    val commitSha: String,
+    val htmlUrl: String
+)
+
 interface GitHubRestApi {
     @GET("user")
     suspend fun getAuthenticatedUser(
@@ -146,6 +190,24 @@ interface GitHubRestApi {
         @Query("per_page") perPage: Int = 30,
         @Header("Authorization") authHeader: String? = null
     ): List<GitHubPrFileDto>
+
+    @GET("repos/{owner}/{repo}/contents/{path}")
+    suspend fun getFileContents(
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Path(value = "path", encoded = true) encodedPath: String,
+        @Query("ref") ref: String,
+        @Header("Authorization") authHeader: String? = null
+    ): GitHubFileContentDto
+
+    @PUT("repos/{owner}/{repo}/contents/{path}")
+    suspend fun updateFileContents(
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Path(value = "path", encoded = true) encodedPath: String,
+        @Body request: GitHubCommitFileRequestDto,
+        @Header("Authorization") authHeader: String
+    ): GitHubCommitFileResponseDto
 }
 
 sealed interface ParsedGitHubTarget {
@@ -450,6 +512,8 @@ class GitHubRepository {
                     patch = file.patch.orEmpty()
                 )
             }
+        val headOwner = pr.head?.repo?.owner?.login?.takeIf { it.isNotBlank() } ?: owner
+        val headRepo = pr.head?.repo?.name?.takeIf { it.isNotBlank() } ?: repo
         GitHubPrPayload(
             owner = owner,
             repo = repo,
@@ -465,16 +529,97 @@ class GitHubRepository {
             deletions = pr.deletions,
             changedFiles = pr.changedFiles,
             state = pr.state,
-            files = files
+            files = files,
+            headRepoOwner = headOwner,
+            headRepoName = headRepo
+        )
+    }.recoverCatching { throw mapHttpError(it) }
+
+    private fun encodeGitHubPath(rawPath: String): String =
+        rawPath.trim().trimStart('/').split("/")
+            .filter { it.isNotEmpty() }
+            .joinToString("/") { segment ->
+                URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+            }
+
+    suspend fun fetchFileContent(
+        owner: String,
+        repo: String,
+        filePath: String,
+        ref: String,
+        token: String? = null
+    ): Result<GitHubRepoFileSnapshot> = runCatching {
+        val encodedPath = encodeGitHubPath(filePath)
+        require(encodedPath.isNotBlank()) { "File path cannot be empty." }
+        val dto = api.getFileContents(
+            owner = owner.trim(),
+            repo = repo.trim(),
+            encodedPath = encodedPath,
+            ref = ref.trim(),
+            authHeader = formatAuthHeader(token)
+        )
+        val rawBase64 = dto.content?.replace("\n", "")?.replace("\r", "")
+            ?: throw IllegalStateException("File $filePath is too large or binary to fetch directly.")
+        val decodedBytes = Base64.decode(rawBase64, Base64.DEFAULT)
+        val textContent = String(decodedBytes, Charsets.UTF_8)
+        GitHubRepoFileSnapshot(
+            path = dto.path.ifBlank { filePath },
+            sha = dto.sha,
+            content = textContent
+        )
+    }.recoverCatching { throw mapHttpError(it) }
+
+    suspend fun commitFileContent(
+        owner: String,
+        repo: String,
+        filePath: String,
+        branch: String,
+        commitMessage: String,
+        updatedContent: String,
+        originalBlobSha: String?,
+        accessToken: String
+    ): Result<GitHubFileCommitResult> = runCatching {
+        val cleanToken = accessToken.trim()
+        require(cleanToken.isNotEmpty()) { "Connect your GitHub account with write (repo) access to commit fixes." }
+        val encodedPath = encodeGitHubPath(filePath)
+        require(encodedPath.isNotBlank()) { "File path cannot be empty." }
+        val base64Content = Base64.encodeToString(
+            updatedContent.toByteArray(Charsets.UTF_8),
+            Base64.NO_WRAP
+        )
+        val response = api.updateFileContents(
+            owner = owner.trim(),
+            repo = repo.trim(),
+            encodedPath = encodedPath,
+            request = GitHubCommitFileRequestDto(
+                message = commitMessage.trim().ifBlank { "fix: apply DiffCraft review fixes" },
+                content = base64Content,
+                sha = originalBlobSha?.takeIf { it.isNotBlank() },
+                branch = branch.trim()
+            ),
+            authHeader = "Bearer $cleanToken"
+        )
+        val commitSha = response.commit?.sha.orEmpty()
+        val commitUrl = response.commit?.htmlUrl.orEmpty()
+            .ifBlank {
+                if (commitSha.isNotBlank()) "https://github.com/$owner/$repo/commit/$commitSha"
+                else "https://github.com/$owner/$repo/tree/$branch"
+            }
+        GitHubFileCommitResult(
+            path = filePath,
+            commitSha = commitSha,
+            htmlUrl = commitUrl
         )
     }.recoverCatching { throw mapHttpError(it) }
 
     private fun mapHttpError(t: Throwable): Exception {
         if (t is HttpException) {
             val message = when (t.code()) {
-                401 -> "GitHub OAuth session expired or invalid (HTTP 401). Please reconnect GitHub."
-                403 -> "GitHub API rate limit reached or repo is private (HTTP 403). Connect GitHub via OAuth2 to access your repositories."
-                404 -> "Repository or Pull Request not found (HTTP 404). Verify owner/repo and PR number."
+                401 -> "GitHub token expired or invalid (HTTP 401). Please reconnect GitHub."
+                403 -> "GitHub access denied or rate limited (HTTP 403). Ensure your token has 'repo' write permission for this branch."
+                404 -> "Repository, branch, or file not found (HTTP 404). Verify repository access and branch name."
+                409 -> "Branch conflict (HTTP 409): the file changed on GitHub since the review loaded. Regenerate the fix to pull the latest version."
+                422 -> "GitHub rejected the commit (HTTP 422): verify the branch exists and isn't protected from direct pushes."
                 else -> "GitHub API error (HTTP ${t.code()}): ${t.message()}"
             }
             return IllegalStateException(message, t)

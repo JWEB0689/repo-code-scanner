@@ -72,6 +72,7 @@ import com.example.data.github.GitHubRepository
 import com.example.data.github.SecureTokenStore
 import com.example.data.repository.FirestoreRepository
 import com.example.ui.components.GitHubOAuthDialog
+import com.example.ui.components.ReviewFixSheet
 import com.example.ui.screens.AnalyzeScreen
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.DashboardScreen
@@ -143,6 +144,7 @@ fun MainShell(
     val analyzerState by viewModel.analyzerState.collectAsStateWithLifecycle()
     val gitHubAuthState by viewModel.gitHubAuthState.collectAsStateWithLifecycle()
     val geminiKeyState by viewModel.geminiKeyState.collectAsStateWithLifecycle()
+    val reviewFixState by viewModel.reviewFixState.collectAsStateWithLifecycle()
     val chatState by viewModel.chatState.collectAsStateWithLifecycle()
     val reviewsState by viewModel.reviewsState.collectAsStateWithLifecycle()
     val trackedReposState by viewModel.trackedReposState.collectAsStateWithLifecycle()
@@ -211,6 +213,24 @@ fun MainShell(
                 scope.launch { snackbarHostState.showSnackbar("Custom Gemini API key removed") }
             },
             onDismiss = { showGitHubOAuthDialog = false },
+            onCopiedNotice = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            }
+        )
+    }
+
+    if (reviewFixState.isSheetVisible) {
+        ReviewFixSheet(
+            state = reviewFixState,
+            onDismiss = viewModel::dismissFixSheet,
+            onRegenerate = viewModel::regenerateFixForActiveReview,
+            onToggleFileSelected = viewModel::toggleFixFileSelection,
+            onCommitMessageChange = viewModel::updateFixCommitMessage,
+            onCommitToGitHub = viewModel::commitSelectedFixesToGitHub,
+            onOpenGitHubConnect = {
+                viewModel.dismissFixSheet()
+                openConnectionsDialog(0)
+            },
             onCopiedNotice = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
             }
@@ -401,6 +421,8 @@ fun MainShell(
                                 viewModel.loadVulnerableSampleDiff()
                                 viewModel.analyzeCustomDiff()
                             },
+                            onFixReview = { rec -> viewModel.openFixSheetForActiveReview(rec) },
+                            isGeneratingFix = reviewFixState.isGenerating,
                             onVerifyWithSearch = viewModel::verifyActiveReviewWithGoogleSearch,
                             onOpenSecurityLab = { selectedTabIndex = MainTab.SECURITY.ordinal },
                             onOpenChat = { selectedTabIndex = MainTab.CHAT.ordinal },
@@ -442,6 +464,8 @@ fun MainShell(
                             onAnalyzeCustomDiff = viewModel::analyzeCustomDiff,
                             onStaticScanOnly = viewModel::runStaticScanOnlyOnCustomDiff,
                             onLoadSampleDiff = viewModel::loadVulnerableSampleDiff,
+                            isGeneratingFix = reviewFixState.isGenerating,
+                            onFixReview = { viewModel.openFixSheetForActiveReview() },
                             onVerifyWithSearch = viewModel::verifyActiveReviewWithGoogleSearch,
                             onOpenInChat = { selectedTabIndex = MainTab.CHAT.ordinal },
                             onCopiedNotice = { msg ->

@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Code
@@ -36,6 +37,8 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.TravelExplore
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -91,6 +94,8 @@ import com.example.ui.theme.Violet400
 fun DashboardHeroScoreCard(
     review: CodeReviewRecord,
     isVerifyingSearch: Boolean,
+    isGeneratingFix: Boolean,
+    onFixReview: () -> Unit,
     onVerifyWithSearch: () -> Unit,
     onOpenChat: () -> Unit,
     onOpenAnalyzer: () -> Unit,
@@ -229,6 +234,39 @@ fun DashboardHeroScoreCard(
             Spacer(modifier = Modifier.height(16.dp))
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
             Spacer(modifier = Modifier.height(12.dp))
+
+            Button(
+                onClick = onFixReview,
+                enabled = !isGeneratingFix,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("dashboard_fix_review_button"),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Emerald400,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
+            ) {
+                if (isGeneratingFix) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Generating Fixes & Diff...")
+                } else {
+                    Icon(
+                        imageVector = Icons.Filled.AutoFixHigh,
+                        contentDescription = "Generate fix and preview commit changes",
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Fix Review & Preview Commit")
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

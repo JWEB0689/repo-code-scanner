@@ -83,6 +83,8 @@ fun DashboardScreen(
     onSelectReview: (CodeReviewRecord) -> Unit,
     onOpenAnalyzer: () -> Unit,
     onRunSampleAudit: () -> Unit,
+    onFixReview: (CodeReviewRecord) -> Unit,
+    isGeneratingFix: Boolean,
     onVerifyWithSearch: () -> Unit,
     onOpenSecurityLab: () -> Unit,
     onOpenChat: () -> Unit,
@@ -278,6 +280,8 @@ fun DashboardScreen(
                         DashboardHeroScoreCard(
                             review = activeReview,
                             isVerifyingSearch = analyzerState.isVerifyingSearch,
+                            isGeneratingFix = isGeneratingFix,
+                            onFixReview = { onFixReview(activeReview) },
                             onVerifyWithSearch = {
                                 if (!isActiveReviewSameAsAnalyzer) {
                                     onSelectReview(activeReview)
